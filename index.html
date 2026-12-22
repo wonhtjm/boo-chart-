@@ -100,13 +100,36 @@
       transition: opacity 0.24s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease, box-shadow 0.25s ease;
       z-index: 65;
     }
+    #dongDrilldownWrap.open,
+    #dongDrilldownWrap.open > .ui-fold-inner,
+    #dongDrilldownBar,
     #topCommandDock.chart-expanded,
     #topCommandDock.chart-expanded #dongDrilldownWrap.open,
     #topCommandDock.chart-expanded #dongDrilldownWrap.open > .ui-fold-inner,
     #dongDrilldownBar.region-expanded {
       overflow: visible !important;
     }
+    #dongDrilldownWrap.open #dongDrilldownBar #btnChartEdgeCloseBar {
+      display: flex !important;
+      opacity: 1 !important;
+      visibility: visible !important;
+      pointer-events: auto !important;
+      height: 112px;
+      z-index: 90 !important;
+      transform: translateY(-50%) translateX(0) scaleY(1);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(129, 140, 248, 0.34);
+    }
+    #dongDrilldownWrap.open #dongDrilldownBar:not(.region-expanded) #btnChartEdgeCloseBar .edge-chevron {
+      transform: rotate(180deg);
+      display: inline-block;
+    }
+    #dongDrilldownWrap.open #dongDrilldownBar #btnChartEdgeCloseBar:hover {
+      border-color: rgba(129, 140, 248, 0.9);
+      box-shadow: 0 12px 34px rgba(99, 91, 255, 0.45);
+      transform: translateY(-50%) translateX(2px) scaleY(1.03);
+    }
     #dongDrilldownBar.region-expanded #btnChartEdgeCloseBar {
+      height: 158px;
       display: flex !important;
       opacity: 1 !important;
       visibility: visible !important;
@@ -1049,7 +1072,7 @@
       <button id="btnChartEdgeCloseBar" type="button" title="오른쪽 드래그: 거의 전체화면 · 왼쪽 드래그/클릭/ESC: 작은 차트"
         class="glass-panel text-indigo-200 hover:text-white select-none">
         <span class="w-1.5 h-16 rounded-full bg-indigo-400/90 block"></span>
-        <span class="text-sm font-extrabold leading-none">‹</span>
+        <span class="edge-chevron text-sm font-extrabold leading-none transition-transform duration-200">‹</span>
       </button>
     </div>
       </div>
@@ -3630,9 +3653,10 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const padL = 6, padR = 48, padT = 10, padB = 20;
       const plotW = w - padL - padR;
       const plotH = h - padT - padB;
-      const candleH = Math.round(plotH * 0.78);
-      const volTop = padT + candleH + 3;
-      const volH = Math.max(12, plotH - candleH - 3);
+      const candleH = Math.round(plotH * 0.75);
+      const volGap = 6;
+      const volTop = padT + candleH + volGap;
+      const volH = Math.max(10, plotH - candleH - volGap);
 
       const hi = Math.max(...candles.map((c) => c.high));
       const lo = Math.min(...candles.map((c) => c.low));
@@ -3663,34 +3687,43 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
       const upColor = state.colorScheme === 'kr' ? '#f04452' : '#10b981';
       const downColor = state.colorScheme === 'kr' ? '#3182f6' : '#ef4444';
-      const bodyW = Math.max(2.6, Math.min(5.4, stepX * 0.68));
+      // Snap bodyW to an odd integer so wicks are dead-center symmetric across both 14M and 60M views!
+      let bodyW = Math.max(1, Math.min(13, Math.floor(stepX * 0.66)));
+      if (bodyW >= 4 && bodyW % 2 === 0) bodyW -= 1;
+      const halfW = Math.floor(bodyW / 2);
+      const candleBottom = padT + candleH;
+      const clampY = (y) => Math.max(padT, Math.min(candleBottom, y));
 
-      // Monthly transaction volume bars along bottom strip
+      // Monthly transaction volume bars cleanly below the candle band (zero overlap)
       const maxVol = Math.max(1, ...candles.map((c) => c.volume || 0));
       candles.forEach((c, i) => {
-        const x = toX(i);
-        const vh = Math.max(1.5, ((c.volume || 0) / maxVol) * volH);
-        ctx.fillStyle = c.close >= c.open ? 'rgba(240, 68, 82, 0.28)' : 'rgba(49, 130, 246, 0.28)';
-        ctx.fillRect(Math.round(x - bodyW / 2), padT + plotH - vh, Math.max(2, Math.round(bodyW)), vh);
+        const cx = Math.floor(toX(i));
+        const vh = Math.max(1, Math.round(((c.volume || 0) / maxVol) * volH));
+        ctx.fillStyle = c.close >= c.open ? 'rgba(240, 68, 82, 0.30)' : 'rgba(49, 130, 246, 0.30)';
+        ctx.fillRect(cx - halfW, padT + plotH - vh, bodyW, vh);
       });
 
-      // 60 Crisp Monthly OHLC Candlesticks (5년어치 월봉)
+      // Crisp pixel-snapped OHLC candlesticks
       candles.forEach((c, i) => {
-        const x = Math.round(toX(i)) + 0.5;
+        const cx = Math.floor(toX(i));
+        const wickX = cx + 0.5;
         const isUp = c.close >= c.open;
         const col = isUp ? upColor : downColor;
-        const yHi = toY(c.high), yLo = toY(c.low);
-        const yO = toY(c.open), yC = toY(c.close);
+        const yHi = Math.round(clampY(toY(c.high)));
+        const yLo = Math.round(clampY(toY(c.low)));
+        const yO = clampY(toY(c.open));
+        const yC = clampY(toY(c.close));
         ctx.strokeStyle = col;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(x, yHi);
-        ctx.lineTo(x, yLo);
+        ctx.moveTo(wickX, yHi);
+        ctx.lineTo(wickX, Math.max(yHi + 1, yLo));
         ctx.stroke();
-        const top = Math.min(yO, yC);
-        const bh = Math.max(2, Math.abs(yC - yO));
+        const rawTop = Math.round(Math.min(yO, yC));
+        const bh = Math.max(2, Math.round(Math.abs(yC - yO)));
+        const top = Math.min(rawTop, candleBottom - bh);
         ctx.fillStyle = col;
-        ctx.fillRect(Math.round(x - bodyW / 2), top, Math.max(2.4, bodyW), bh);
+        ctx.fillRect(cx - halfW, top, bodyW, bh);
       });
 
       // Subtle MA12 trend line (amber)
@@ -5674,7 +5707,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         edgeBar.addEventListener('click', (e) => {
           e.stopPropagation();
           if (suppressClick) return;
-          setRegionChartExpanded(false);
+          setRegionChartExpanded(!state.regionChartExpanded);
         });
       })();
 
