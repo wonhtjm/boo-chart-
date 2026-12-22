@@ -1,0 +1,54 @@
+name: Update MOLIT Seoul Real-Estate Data
+
+on:
+  schedule:
+    - cron: '0 22 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '수집 모드 (daily: 최근 2개월 / backfill: 과거 일괄)'
+        required: true
+        default: 'daily'
+        type: choice
+        options:
+          - daily
+          - backfill
+      start_ym:
+        description: 'backfill 시작년월 (YYYYMM, 예: 200601)'
+        required: false
+        default: '201601'
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-and-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Fetch latest MOLIT Seoul data
+        env:
+          MOLIT_API_KEY: ${{ secrets.MOLIT_API_KEY }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'daily' }}"
+          START="${{ github.event.inputs.start_ym || '201601' }}"
+          python3 scripts/fetch_molit.py --mode "$MODE" --start "$START" --out data/molit_seoul_live.json
+
+      - name: Commit & push updated dataset
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/molit_seoul_live.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update MOLIT Seoul real-estate data"
+            git push
+          else
+            echo "변경 사항 없음"
+          fi
