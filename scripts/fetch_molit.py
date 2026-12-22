@@ -57,7 +57,7 @@ SMOOTH_SERIES_KEYS = (
 )
 
 BACKFILL_FLOOR_YM = "200601"
-BACKFILL_CHUNK_MONTHS = 12
+BACKFILL_CHUNK_MONTHS = 36  # 개발계정 일일 한도(1,000회/API) 97.5% 활용: 백필 36개월(900) + 경계 1개월(25) + 최신 2개월(50) = 975회
 APT_AREA_MIN = 50.0
 APT_AREA_MAX = 115.0
 APT84_AREA_MIN = 80.0
@@ -671,8 +671,9 @@ def plan_target_months(store: dict, mode: str, end_ym: str, explicit_start: str)
         print(f"[INFO] v4 초기 14개월 반복매매 구축: {start_ym} ~ {end_ym} (다음 백필 커서: {next_cursor})")
         return list(iter_ym(start_ym, end_ym)), (None if done else next_cursor), done, True
 
-    # 2) 최신 3개월은 항상 갱신 (반복매매 직전월 매칭 확보)
-    recent_3m = list(iter_ym(shift_ym_yyyymm(end_ym, -2), end_ym))
+    # 2) 백필 중에는 최신 2개월(50회), 완료 후에는 최신 3개월(75회) 갱신
+    recent_back = -1 if not store.get("backfillComplete") else -2
+    recent_3m = list(iter_ym(shift_ym_yyyymm(end_ym, recent_back), end_ym))
 
     # 3) 2006-01까지 아직 미완료라면 1년(12개월) + 경계 1개월 오버랩 역순 자동 백필
     if not store.get("backfillComplete"):
@@ -726,7 +727,7 @@ def main():
         k: {} for k in (APT_SERIES_KEYS + SMOOTH_SERIES_KEYS)
     }
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         for ym in target_yms:
             ym_dash = f"{ym[:4]}-{ym[4:6]}"
             t0 = time.time()
@@ -772,7 +773,7 @@ def main():
                     ym_records += len(j_items) + len(w_items)
 
             total_records += ym_records
-            print(f"[MONTH] {ym_dash} 완료: {ym_records:,}건 ({time.time() - t0:.1f}s)")
+            print(f"[MONTH] {ym_dash} 완료: {ym_records:,}건 ({time.time() - t0:.1f}s)", flush=True)
             if len(_disabled_endpoints) == len(ep_names):
                 print("[ERROR] 모든 API 엔드포인트가 중단되어 수집을 조기 종료합니다.")
                 completed_all_months = False
