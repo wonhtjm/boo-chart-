@@ -27,8 +27,8 @@
     .tabular-nums { font-variant-numeric: tabular-nums; }
     .glass-panel {
       background: var(--bg-glass);
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
       border: 1px solid var(--border-subtle);
       box-shadow: 0 12px 36px rgba(0, 0, 0, 0.48);
     }
@@ -2292,6 +2292,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       return out;
     }
 
+    function normalizeDongBase(name) {
+      return String(name || '')
+        .trim()
+        .replace(/\s+/g, '')
+        .replace(/제?(\d+)(동)$/g, '$2')
+        .replace(/(\d+가)\d+동$/g, '$1');
+    }
+
     function dongNameHash(str) {
       let h = 2166136261;
       for (let i = 0; i < str.length; i++) {
@@ -2311,7 +2319,11 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     function computeDongStats(gu, distStatsOverride = null) {
       // Official MOLIT data is aggregated at 25-district (구) level only.
       // Rather than fabricating per-dong estimates, mark every dong honestly as null ('자료없음').
-      const allDongNames = Array.from(new Set(SEOUL_GU_DONGS[gu] || []));
+      const allDongNames = Array.from(new Set(
+        (typeof SEOUL_GEO_BUNDLE !== 'undefined' && Array.isArray(SEOUL_GEO_BUNDLE?.dongs))
+          ? SEOUL_GEO_BUNDLE.dongs.filter((x) => x.gu === gu).map((x) => x.d)
+          : []
+      ));
       return allDongNames.map((dong) => ({
         dong,
         avgVal: null,
