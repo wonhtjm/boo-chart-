@@ -843,8 +843,8 @@
     <div id="row2Card" class="glass-panel rounded-2xl overflow-hidden pointer-events-auto">
       <div class="dock-row2 no-scrollbar p-1.5 flex flex-wrap items-center justify-between gap-1.5">
         <div class="flex items-center gap-0.5 bg-slate-900/70 p-0.5 rounded-xl" id="metricGroup">
-          <button class="seg-btn active" data-metric="peak">전고점 대비</button>
-          <button class="seg-btn" data-metric="change">기간 변동률</button>
+          <button class="seg-btn" data-metric="peak">전고점 대비</button>
+          <button class="seg-btn active" data-metric="change">기간 변동률</button>
           <button class="seg-btn" data-metric="jeonseRatio">전세가율</button>
         </div>
 
@@ -863,7 +863,7 @@
       </div>
 
       <!-- Smoothly expands downward when "기간 변동률" is selected -->
-      <div id="changePeriodPanel">
+      <div id="changePeriodPanel" class="open">
         <div>
           <div class="px-2 pb-2 pt-1.5 border-t border-slate-700/50 bg-slate-950/35">
             <div class="flex items-center gap-1 flex-wrap" id="changeModeGroup">
@@ -2115,7 +2115,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       propertyFilter: 'all',
       dealType: 'sale',
       currency: 'KRW',          // 'KRW' | 'USD'
-      heatmapMetric: 'peak',    // 'peak' | 'change' | 'jeonseRatio'
+      heatmapMetric: 'change',  // 'peak' | 'change' | 'jeonseRatio'
       changeMode: 'mom',        // 'mom' | 'yoy' | 'custom' | 'regime'
       changeStartYm: '2020-01',
       changeEndYm: '2026-10',
@@ -2218,15 +2218,19 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     ];
 
     const GRAD_CHANGE = [
-      [-6.0,  [22, 60, 163]],
-      [-2.0,  [37, 99, 235]],   // -2% 선명한 블루
-      [-0.8,  [55, 102, 175]],  // -0.8% 부드러운 블루
-      [-0.15, [64, 78, 104]],   // 약보합 (회청)
-      [0.0,   [70, 76, 87]],    // 완전 보합 (중립 회색)
-      [0.15,  [94, 68, 76]],    // 강보합 (회적)
-      [0.8,   [176, 48, 78]],   // +0.8% 부드러운 로즈
-      [2.0,   [225, 29, 72]],   // +2% 선명한 레드
-      [6.0,   [185, 16, 56]],
+      [-12.0, [15, 42, 148]],   // 대폭 하락: 가장 진한 딥 블루
+      [-6.0,  [24, 68, 196]],   // 강한 하락: 진한 로얄 블루
+      [-3.0,  [37, 99, 235]],   // 하락: 선명한 블루
+      [-1.5,  [56, 118, 214]],  // 중간 하락: 또렷한 블루
+      [-0.6,  [72, 100, 152]],  // 소폭 하락: 은은한 블루
+      [-0.1,  [68, 76, 94]],    // 약보합: 거의 중립 회청
+      [0.0,   [70, 76, 87]],    // 완전 보합: 중립 회색
+      [0.1,   [92, 70, 78]],    // 강보합: 거의 중립 회적
+      [0.6,   [148, 60, 82]],   // 소폭 상승: 은은한 로즈
+      [1.5,   [198, 42, 76]],   // 중간 상승: 또렷한 로즈 레드
+      [3.0,   [228, 24, 68]],   // 상승: 선명한 레드
+      [6.0,   [240, 14, 58]],   // 강한 상승: 진한 크림슨 레드
+      [12.0,  [212, 6, 48]],    // 대폭 상승: 가장 진한 딥 크림슨
     ];
 
     const GRAD_JEONSE = [
@@ -2249,6 +2253,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     function formatMetricShort(val) {
       if (val === null || val === undefined || !Number.isFinite(val)) return '자료없음';
       if (state.heatmapMetric === 'jeonseRatio') return `${val.toFixed(0)}%`;
+      if (state.heatmapMetric === 'peak' && val >= -0.05) return '신 고가!';
       return `${val > 0 ? '+' : ''}${val.toFixed(1)}%`;
     }
 
