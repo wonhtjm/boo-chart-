@@ -6290,14 +6290,16 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             const mergedMonths = Array.from(allMonthSet).sort();
             const oldIdx = new Map(baseMonths.map((ym, i) => [ym, i]));
             for (const target of Object.values(MOLIT_SEOUL_MONTHLY.monthly)) {
-              const np = [], nq = [], nc = [];
+              const np = [], nq = [], nc = [], nr = target._rawP ? [] : null;
               for (const ym of mergedMonths) {
                 const oi = oldIdx.get(ym);
                 np.push(oi !== undefined ? target.p[oi] : null);
                 nq.push(oi !== undefined ? target.q[oi] : null);
                 nc.push(oi !== undefined ? (target.c?.[oi] || 0) : 0);
+                if (nr) nr.push(oi !== undefined ? target._rawP[oi] : null);
               }
               target.p = np; target.q = nq; target.c = nc;
+              if (nr) target._rawP = nr;
             }
             MOLIT_SEOUL_MONTHLY.months = mergedMonths;
           }
@@ -6324,6 +6326,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
                 target.p[bi] = pVal;
                 target.q[bi] = pVal;
                 target.c[bi] = cVal;
+                if (target._rawP) target._rawP[bi] = pVal;
               }
             });
             if (isV4Hybrid && preSeamP > 0 && liveFirstP > 0 && firstLiveIdx > 0) {
