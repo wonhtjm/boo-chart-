@@ -6243,9 +6243,13 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           // Auto-advance default month to latest live month with sufficient Seoul-wide volume (>= 800건)
           let bestLiveYm = null;
           payload.months.forEach((ym, j) => {
-            let totalC = 0;
-            Object.values(payload.monthly).forEach((d) => { totalC += (d.c?.[j] || 0); });
-            if (totalC >= 800) bestLiveYm = ym;
+            let totalC = 0, validGu = 0;
+            Object.values(payload.monthly).forEach((d) => {
+              const c = d.c?.[j] || 0;
+              totalC += c;
+              if (c > 0 && d.p?.[j] > 0) validGu++;
+            });
+            if (totalC >= 2000 && validGu >= 22) bestLiveYm = ym;
           });
           if (bestLiveYm) {
             const liveTi = TIMELAPSE_MONTHS.indexOf(bestLiveYm);

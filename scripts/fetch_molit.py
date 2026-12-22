@@ -15,6 +15,7 @@ import os
 import statistics
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -74,9 +75,9 @@ def _fetch_xml(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> ET.E
     )
     req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/3.1"})
     last_err = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 raw = resp.read()
             root = ET.fromstring(raw)
             code = (root.findtext(".//resultCode") or "").strip()
@@ -88,10 +89,14 @@ def _fetch_xml(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> ET.E
             return root
         except MolitApiFatalError:
             raise
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise MolitApiFatalError(str(e.code), f"HTTP {e.code} {e.reason}")
+            last_err = e
+            time.sleep(0.8 * (attempt + 1))
         except Exception as e:
             last_err = e
-            if attempt == 0:
-                time.sleep(0.3)
+            time.sleep(0.8 * (attempt + 1))
     raise last_err
 
 
@@ -286,7 +291,7 @@ def main():
     total_records = 0
     ep_names = list(ENDPOINTS.keys())
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         for ym in iter_ym(start_ym, end_ym):
             ym_dash = f"{ym[:4]}-{ym[4:6]}"
             t0 = time.time()
