@@ -6302,23 +6302,121 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             MOLIT_SEOUL_MONTHLY.months = mergedMonths;
           }
           const idxMap = new Map(MOLIT_SEOUL_MONTHLY.months.map((ym, i) => [ym, i]));
+          const isV4Hybrid = (payload.schemaVersion || 0) >= 4 && payload.indexMethod === 'repeat-sales-hybrid';
+          const liveYmSet = new Set(payload.months);
+          const sortedLiveYms = [...payload.months].sort();
+          const firstLiveYm = sortedLiveYms[0];
+          const firstLiveIdx = firstLiveYm ? idxMap.get(firstLiveYm) : undefined;
+
           for (const [gu, liveData] of Object.entries(payload.monthly)) {
             const target = MOLIT_SEOUL_MONTHLY.monthly[gu];
             if (!target) continue;
+            // v4 반복매매 지수 적용 전, 내장 과거 구간의 마지막 연결점 비율을 계산해 경계 단차 제거
+            const preSeamP = (firstLiveIdx !== undefined && firstLiveIdx > 0) ? target.p[firstLiveIdx] : null;
+            let liveFirstP = null;
             payload.months.forEach((ym, j) => {
               const bi = idxMap.get(ym);
               if (bi === undefined) return;
-              const pVal = liveData.q?.[j] || liveData.p?.[j];
+              const pVal = isV4Hybrid ? (liveData.p?.[j] || liveData.q?.[j]) : (liveData.q?.[j] || liveData.p?.[j]);
               const cVal = liveData.c?.[j] || 0;
               if (pVal && pVal > 0 && cVal > 0) {
+                if (ym === firstLiveYm) liveFirstP = pVal;
                 target.p[bi] = pVal;
                 target.q[bi] = pVal;
                 target.c[bi] = cVal;
               }
             });
+            if (isV4Hybrid && preSeamP > 0 && liveFirstP > 0 && firstLiveIdx > 0) {
+              const spliceRatio = Math.max(0.75, Math.min(1.33, liveFirstP / preSeamP));
+              // 최근 12개월 경계 구간에 점진적 블렌딩 적용(과거 장기 추세 보존 + 경계 단차 0)
+              const blendWin = 12;
+              for (let k = Math.max(0, firstLiveIdx - blendWin); k < firstLiveIdx; k++) {
+                if (target.p[k] > 0) {
+                  const alpha = (k - (firstLiveIdx - blendWin) + 1) / (blendWin + 1);
+                  const factor = 1 + (spliceRatio - 1) * alpha;
+                  target.p[k] = Math.round(target.p[k] * factor);
+                  target.q[k] = target.p[k];
+                }
+              }
+            }
           }
+          // v4 미만 구버전 라이브 데이터일 때도 클라이언트 측 3개월 거래량 가중 스무딩 자동 적용
+          if (!isV4Hybrid) {
+            smoothEmbeddedMolitMonthly(true);
+          }
+
+          const smoothSeriesMapClient = (ser, guRef = null) => {
+            if (!ser) return ser;
+            const yms = Object.keys(ser).sort();
+            const out = {};
+            let prevSm = null, prevYm = null;
+            const ymInt = (s) => { const [y, m] = s.split('-'); return Number(y) * 12 + (Number(m) - 1); };
+            const byInt = new Map();
+            yms.forEach((ym) => {
+              const r = ser[ym];
+              const p = r?.q || r?.p;
+              const c = r?.c || 0;
+              if (p > 0 && c > 0) byInt.set(ymInt(ym), { p, c });
+            });
+            for (const ym of yms) {
+              const r = ser[ym];
+              const yi = ymInt(ym);
+              const cur = byInt.get(yi);
+              if (!cur) continue;
+              const wins = [[yi - 2, 0.25], [yi - 1, 0.35], [yi, 0.40]];
+              let num = 0, den = 0, c3 = 0;
+              for (const [wi, bw] of wins) {
+                const it = byInt.get(wi);
+                if (it) {
+                  const w = bw * Math.sqrt(it.c);
+                  num += it.p * w;
+                  den += w;
+                  c3 += it.c;
+                }
+              }
+              let sm = den > 0 ? num / den : cur.p;
+              if (guRef && prevSm > 0 && prevYm && c3 < 8) {
+                const gCur = guRef[ym]?.p, gPrv = guRef[prevYm]?.p;
+                if (gCur > 0 && gPrv > 0) {
+                  const guChg = (gCur - gPrv) / gPrv;
+                  const ownChg = (sm - prevSm) / prevSm;
+                  const wOwn = c3 / (c3 + 5);
+                  const blended = Math.max(-0.08, Math.min(0.08, wOwn * ownChg + (1 - wOwn) * guChg));
+                  sm = prevSm * (1 + blended);
+                }
+              } else if (prevSm > 0) {
+                const chg = Math.max(-0.09, Math.min(0.09, (sm - prevSm) / prevSm));
+                sm = prevSm * (1 + chg);
+              }
+              const smInt = Math.round(sm);
+              out[ym] = { p: smInt, q: smInt, c: cur.c };
+              prevSm = smInt;
+              prevYm = ym;
+            }
+            return out;
+          };
+
           const expDongsByType = expandDongsByType(payload.dongsByType);
           const expByType = expandByType(payload.byType);
+          if (!isV4Hybrid) {
+            if (expByType) {
+              for (const tk of Object.keys(expByType)) {
+                for (const gu of Object.keys(expByType[tk] || {})) {
+                  expByType[tk][gu] = smoothSeriesMapClient(expByType[tk][gu], null);
+                }
+              }
+            }
+            if (expDongsByType) {
+              for (const tk of Object.keys(expDongsByType)) {
+                for (const gu of Object.keys(expDongsByType[tk] || {})) {
+                  const guRef = expByType?.[tk]?.[gu] || null;
+                  for (const dn of Object.keys(expDongsByType[tk][gu] || {})) {
+                    expDongsByType[tk][gu][dn] = smoothSeriesMapClient(expDongsByType[tk][gu][dn], guRef);
+                  }
+                }
+              }
+            }
+          }
           if (expDongsByType) {
             window.MOLIT_SEOUL_DONGS_BYTYPE_LIVE = expDongsByType;
             if (expDongsByType.apt_sale) window.MOLIT_SEOUL_DONGS_LIVE = expDongsByType.apt_sale;
@@ -6355,7 +6453,50 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       }
     }
 
+    function smoothEmbeddedMolitMonthly(forceResmooth = false) {
+      if (typeof MOLIT_SEOUL_MONTHLY === 'undefined' || !MOLIT_SEOUL_MONTHLY?.monthly) return;
+      if (MOLIT_SEOUL_MONTHLY._smoothed && !forceResmooth) return;
+      const n = MOLIT_SEOUL_MONTHLY.months.length;
+      for (const m of Object.values(MOLIT_SEOUL_MONTHLY.monthly)) {
+        const srcP = m._rawP ? m._rawP.slice() : m.p.slice();
+        const srcC = m.c || [];
+        if (!m._rawP) m._rawP = srcP.slice();
+        const outP = new Array(n).fill(null);
+        let prev = null;
+        for (let i = 0; i < n; i++) {
+          const curP = srcP[i];
+          if (!curP || curP <= 0) { outP[i] = curP; continue; }
+          // 3개월 거래량 가중 이동평균 (거래량 적은 달의 고가/저가 단지 구성 쏠림 완화)
+          let num = 0, den = 0;
+          const wins = [[i - 2, 0.25], [i - 1, 0.35], [i, 0.40]];
+          for (const [idx, bw] of wins) {
+            if (idx >= 0 && srcP[idx] > 0) {
+              const cnt = Math.max(1, srcC[idx] || 10);
+              const w = bw * Math.sqrt(cnt);
+              num += srcP[idx] * w;
+              den += w;
+            }
+          }
+          let sm = den > 0 ? num / den : curP;
+          // 단월 급등락(±7.5% 초과) 완화
+          if (prev > 0) {
+            const rawChg = (sm - prev) / prev;
+            if (Math.abs(rawChg) > 0.075) {
+              const damped = Math.sign(rawChg) * (0.075 + (Math.abs(rawChg) - 0.075) * 0.25);
+              sm = prev * (1 + Math.max(-0.095, Math.min(0.095, damped)));
+            }
+          }
+          outP[i] = Math.round(sm);
+          prev = outP[i];
+        }
+        m.p = outP;
+        m.q = outP.slice();
+      }
+      MOLIT_SEOUL_MONTHLY._smoothed = true;
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
+      smoothEmbeddedMolitMonthly();
       bindEvents();
       initMap();
       tryLoadDailyBatchDataset();

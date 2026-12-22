@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """
-국토교통부 실거래가 Open API 통합 수집기 (富차트 v3 · 2006년 점진적 자동 백필 + 50~115㎡ 국평대 중앙값 통일)
+국토교통부 실거래가 Open API 통합 수집기 (富차트 v4 · 하이브리드 베스트)
 - 환경변수 MOLIT_API_KEY (공공데이터포털 공통 인증키 1개로 6개 API 전부 호출)
-- ① 아파트(매매·전월세): 전용 50~115㎡ 국평대 거래 우선(0건일 때만 전체 폴백) + 84㎡ 환산 중앙값(q)으로 통일
-- ② 오피스텔·연립다세대(빌라): 전체(12㎡+) 84㎡ 환산 중앙값(q) 통일 + 빌라 매매 신규 URL(RTMSDataSvcRHTrade2)
+- ① 아파트(매매·전월세 / 전체 50~115㎡ · 순수 33평 80~88㎡):
+    동일 단지·동일 평형(±1.5㎡) 반복매매 지수(Repeat-Sales Chain-Linked Index) +
+    소표본 동→구→서울 계층적 수축 보정(Empirical Bayes Shrinkage)으로 단지 구성 왜곡(±25% 톱니) 원천 제거
+- ② 오피스텔·연립다세대(빌라):
+    3개월 거래량 가중 이동평균 + 소표본 동 구 추세 혼합 보정 + 빌라 매매 신규 URL(RTMSDataSvcRHTrade2)
 - ③ 2006-01까지 점진적 자동 백필:
-    · 최초(v3 전환) 1회: 최근 14개월(전년동월 포함) 구축 + backfillCursorYm 설정
-    · 이후 매 실행(daily): 최신 2개월 갱신 + 과거 12개월(1년치)씩 역순 자동 수집 (API당 ~350회, 일일 한도 안전)
-    · 2006-01 도달 시 backfillComplete=True → 이후부터는 최근 2개월 신규 변동분만 갱신
-- ④ 초경량 [p, c] 튜플 포맷으로 20년(2006~2026) 구·동별 9종 전체를 단일 JSON에 저장 (기존 update_molit.yml 그대로 호환)
+    · 최초(v4 전환) 1회: 최근 14개월 구축 + backfillCursorYm 설정
+    · 이후 매 실행(daily): 최신 3개월 갱신 + 과거 12개월(+경계 1개월 오버랩) 역순 자동 수집
+    · 2006-01 도달 시 backfillComplete=True → 이후 최근 3개월 증분 갱신만 수행
+- ④ 경량 튜플 포맷([p, c, r_bps] / [p, c, raw_p])으로 20년치 구·동별 12종 전체를 단일 JSON에 저장
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import json
+import math
 import os
+import re
 import statistics
 import threading
 import time
@@ -42,12 +47,28 @@ ENDPOINTS = {
     "villa_rent": "https://apis.data.go.kr/1613000/RTMSDataSvcRHRent/getRTMSDataSvcRHRent",
 }
 
+APT_SERIES_KEYS = (
+    "apt_sale", "apt_jeonse", "apt_wolse",
+    "apt84_sale", "apt84_jeonse", "apt84_wolse",
+)
+SMOOTH_SERIES_KEYS = (
+    "officetel", "officetel_jeonse", "officetel_wolse",
+    "villa", "villa_jeonse", "villa_wolse",
+)
+
 BACKFILL_FLOOR_YM = "200601"
 BACKFILL_CHUNK_MONTHS = 12
 APT_AREA_MIN = 50.0
 APT_AREA_MAX = 115.0
 APT84_AREA_MIN = 80.0
 APT84_AREA_MAX = 88.0
+
+# 반복매매 이상치 및 수축 파라미터
+RS_LOOKBACK_MONTHS = 12
+RS_PAIR_MAX_MONTHLY_CHG = 0.12   # 개별 단지 월간 ±12% 초과 쌍은 특수거래/오기로 제외
+RS_FINAL_MAX_MONTHLY_CHG = 0.08  # 최종 구/동 월간 변동률 하드캡 ±8%
+RS_GU_SHRINK_K = 8.0             # 구 표본 수축 강도 (서울 평균 방향)
+RS_DONG_SHRINK_K = 6.0           # 동 표본 수축 강도 (소속 구 방향)
 
 FATAL_API_CODES = {"20", "22", "30", "31", "32"}
 _disabled_endpoints: set[str] = set()
@@ -78,13 +99,30 @@ def shift_ym_yyyymm(ym: str, delta_months: int) -> str:
     return f"{ny:04d}{nm + 1:02d}"
 
 
+def ym_to_int(ym_dash: str) -> int:
+    y, m = ym_dash.split("-")
+    return int(y) * 12 + (int(m) - 1)
+
+
+def int_to_ym(val: int) -> str:
+    y, m = divmod(val, 12)
+    return f"{y:04d}-{m + 1:02d}"
+
+
+def _norm_complex_name(name: str, jibun: str) -> str:
+    s = re.sub(r"\s+", "", (name or "").strip()).lower()
+    if s:
+        return s
+    return f"jibun:{re.sub(r'[^0-9-]', '', (jibun or '').strip())}"
+
+
 def _fetch_xml(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> ET.Element:
     key_param = api_key if "%" in api_key else urllib.parse.quote(api_key, safe="")
     url = (
         f"{endpoint}?serviceKey={key_param}"
         f"&LAWD_CD={lawd_cd}&DEAL_YMD={deal_ymd}&pageNo=1&numOfRows=9999"
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/3.5"})
+    req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/4.0"})
     last_err = None
     for attempt in range(3):
         try:
@@ -118,15 +156,14 @@ def _parse_area(area_str: str) -> float:
         return 84.0
 
 
-def _pick_representative_prices(items: list[dict], prefer_apt_band: bool, strict_84: bool = False) -> list[int]:
-    """strict_84=True면 순수 33평(80~88㎡)만 엄격 필터링, prefer_apt_band면 50~115㎡ 우선."""
+def _pick_items(items: list[dict], prefer_apt_band: bool, strict_84: bool = False) -> list[dict]:
     if strict_84:
-        return [x["price"] for x in items if APT84_AREA_MIN <= x["area"] <= APT84_AREA_MAX]
+        return [x for x in items if APT84_AREA_MIN <= x["area"] <= APT84_AREA_MAX]
     if prefer_apt_band:
-        band = [x["price"] for x in items if APT_AREA_MIN <= x["area"] <= APT_AREA_MAX]
+        band = [x for x in items if APT_AREA_MIN <= x["area"] <= APT_AREA_MAX]
         if band:
             return band
-    return [x["price"] for x in items]
+    return items
 
 
 def fetch_sale_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> list[dict]:
@@ -138,11 +175,20 @@ def fetch_sale_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -
         amt_str = (item.findtext("dealAmount") or "").replace(",", "").strip()
         area = _parse_area((item.findtext("excluUseAr") or "").replace(",", "").strip())
         dong = (item.findtext("umdNm") or "").strip()
+        cname = (
+            item.findtext("aptNm")
+            or item.findtext("offiNm")
+            or item.findtext("mhouseNm")
+            or ""
+        ).strip()
+        jibun = (item.findtext("jibun") or "").strip()
         if amt_str.isdigit():
             val = int(amt_str)
             if val > 0 and area >= 12.0:
                 norm84 = int(round(val * (84.0 / area)))
-                items.append({"price": norm84, "area": area, "dong": dong})
+                area_bucket = int(round(area / 3.0) * 3)
+                ukey = f"{dong}|{_norm_complex_name(cname, jibun)}|{area_bucket}"
+                items.append({"price": norm84, "area": area, "dong": dong, "ukey": ukey})
     return items
 
 
@@ -158,27 +204,37 @@ def fetch_rent_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -
         mrent_str = (item.findtext("monthlyRent") or "0").replace(",", "").strip()
         area = _parse_area((item.findtext("excluUseAr") or "").replace(",", "").strip())
         dong = (item.findtext("umdNm") or "").strip()
+        cname = (
+            item.findtext("aptNm")
+            or item.findtext("offiNm")
+            or item.findtext("mhouseNm")
+            or ""
+        ).strip()
+        jibun = (item.findtext("jibun") or "").strip()
         if area < 12.0:
             continue
+        area_bucket = int(round(area / 3.0) * 3)
+        ukey = f"{dong}|{_norm_complex_name(cname, jibun)}|{area_bucket}"
         mrent = int(mrent_str) if mrent_str.isdigit() else 0
         dep = int(dep_str) if dep_str.isdigit() else 0
         if mrent == 0 and dep > 0:
             norm84 = int(round(dep * (84.0 / area)))
-            jeonse_items.append({"price": norm84, "area": area, "dong": dong})
+            jeonse_items.append({"price": norm84, "area": area, "dong": dong, "ukey": ukey})
         elif mrent > 0:
             norm84_rent = int(round(mrent * (84.0 / area)))
             if norm84_rent > 0:
-                wolse_items.append({"price": norm84_rent, "area": area, "dong": dong})
+                wolse_items.append({"price": norm84_rent, "area": area, "dong": dong, "ukey": ukey})
     return jeonse_items, wolse_items
 
 
 def fresh_store() -> dict:
     return {
-        "source": "국토교통부 실거래가 Open API (6종 · 아파트 50~115㎡ 중앙값 · 구/동별 · 2006~2026 점진 백필)",
+        "source": "국토교통부 실거래가 Open API (v4 하이브리드 · 아파트 반복매매지수 · 오피/빌라 3개월 가중보정 · 2006 점진 백필)",
         "normalized84": True,
         "medianMode": True,
+        "indexMethod": "repeat-sales-hybrid",
         "aptAreaBand": "50-115",
-        "schemaVersion": 3,
+        "schemaVersion": 4,
         "backfillFloorYm": BACKFILL_FLOOR_YM,
         "backfillCursorYm": None,
         "backfillComplete": False,
@@ -186,6 +242,7 @@ def fresh_store() -> dict:
         "monthly": {gu: {"p": [], "q": [], "c": []} for gu in SEOUL_LAWD_CD},
         "byType": {},
         "dongsByType": {},
+        "rsAnchors": {},
     }
 
 
@@ -193,11 +250,12 @@ def load_existing(out_path: Path) -> dict:
     if out_path.exists():
         try:
             data = json.loads(out_path.read_text(encoding="utf-8"))
-            if data.get("schemaVersion", 0) < 3 or data.get("medianMode") is not True:
-                print("[INFO] v3(아파트 50~115㎡ 중앙값 + 경량 스키마) 전환 → 14개월 기준 재구축 후 2006년까지 점진 백필을 시작합니다.")
+            if data.get("schemaVersion", 0) < 4 or data.get("indexMethod") != "repeat-sales-hybrid":
+                print("[INFO] v4(아파트 반복매매 지수 + 오피/빌라 3개월 가중보정) 전환 → 최근 14개월 기준 재구축을 시작합니다.")
                 return fresh_store()
             data.setdefault("byType", {})
             data.setdefault("dongsByType", {})
+            data.setdefault("rsAnchors", {})
             data.setdefault("backfillFloorYm", BACKFILL_FLOOR_YM)
             data.setdefault("backfillComplete", False)
             return data
@@ -206,24 +264,7 @@ def load_existing(out_path: Path) -> dict:
     return fresh_store()
 
 
-def _upsert_dongs_for_type(store: dict, type_key: str, ym_dash: str, gu: str, items: list[dict], prefer_apt_band: bool, strict_84: bool = False):
-    by_dong: dict[str, list[dict]] = {}
-    for x in items:
-        if x["dong"]:
-            by_dong.setdefault(x["dong"], []).append(x)
-    if not by_dong:
-        return
-    gu_dongs = store.setdefault("dongsByType", {}).setdefault(type_key, {}).setdefault(gu, {})
-    for d_name, d_items in by_dong.items():
-        prices = _pick_representative_prices(d_items, prefer_apt_band, strict_84=strict_84)
-        if not prices:
-            continue
-        med = int(round(statistics.median(prices)))
-        # 초경량 [중앙값, 거래건수] 튜플로 저장 (기존 대비 3.5배 절감 → 20년치 단일 파일 수용)
-        gu_dongs.setdefault(d_name, {})[ym_dash] = [med, len(prices)]
-
-
-def upsert_apt_sale(store: dict, ym_dash: str, gu: str, items: list[dict]):
+def ensure_month_slot(store: dict, ym_dash: str) -> int:
     months = store["months"]
     if ym_dash not in months:
         months.append(ym_dash)
@@ -235,31 +276,364 @@ def upsert_apt_sale(store: dict, ym_dash: str, gu: str, items: list[dict]):
                 while len(m[k]) < len(months) - 1:
                     m[k].append(fill)
                 m[k].insert(idx, fill)
-    idx = months.index(ym_dash)
-    m = store["monthly"][gu]
-    if items:
-        prices = _pick_representative_prices(items, prefer_apt_band=True)
-        med = int(round(statistics.median(prices)))
-        m["p"][idx] = med
-        m["q"][idx] = med
-        m["c"][idx] = len(prices)
-        _upsert_dongs_for_type(store, "apt_sale", ym_dash, gu, items, prefer_apt_band=True)
-    else:
-        m["p"][idx] = None
-        m["q"][idx] = None
-        m["c"][idx] = 0
+    return months.index(ym_dash)
 
 
-def upsert_extra_type(store: dict, type_key: str, ym_dash: str, gu: str, items: list[dict], prefer_apt_band: bool, strict_84: bool = False):
-    if not items:
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def _weighted_median(pairs: list[tuple[float, float]]) -> float:
+    """(value, weight) 리스트의 가중 중앙값."""
+    valid = sorted([(v, w) for v, w in pairs if v and v > 0 and w > 0], key=lambda x: x[0])
+    if not valid:
+        return 0.0
+    total_w = sum(w for _, w in valid)
+    acc = 0.0
+    for v, w in valid:
+        acc += w
+        if acc >= total_w * 0.5:
+            return v
+    return valid[-1][0]
+
+
+def apply_repeat_sales_for_apt_series(
+    store: dict,
+    type_key: str,
+    raw_by_ym_gu: dict[str, dict[str, list[dict]]],
+    refresh_anchors: bool,
+):
+    """
+    동일 단지·동일 평형 반복매매(Repeat-Sales) 월간 변동률을 계산하고,
+    소표본 동→구→서울 수축(Empirical Bayes Shrinkage) 후 기준 앵커에서 양방향 체인 연결.
+    """
+    fetched_yms = sorted(raw_by_ym_gu.keys())
+    if not fetched_yms:
         return
-    prices = _pick_representative_prices(items, prefer_apt_band=prefer_apt_band, strict_84=strict_84)
-    if not prices:
-        return
-    med = int(round(statistics.median(prices)))
-    bt = store.setdefault("byType", {}).setdefault(type_key, {}).setdefault(gu, {})
-    bt[ym_dash] = [med, len(prices)]
-    _upsert_dongs_for_type(store, type_key, ym_dash, gu, items, prefer_apt_band=prefer_apt_band, strict_84=strict_84)
+
+    # 1) 각 (gu, ym, ukey)별 중앙값 구축 (복수 거래가 있는 경우 중앙값으로 대표)
+    unit_hist: dict[tuple[str, str], dict[int, float]] = {}  # (gu, ukey) -> {ym_int: median_price}
+    raw_gu_med: dict[str, dict[str, tuple[int, int]]] = {}   # gu -> ym -> (med, cnt)
+    raw_dong_med: dict[str, dict[str, dict[str, tuple[int, int]]]] = {}  # gu -> dong -> ym -> (med, cnt)
+
+    for ym in fetched_yms:
+        ym_i = ym_to_int(ym)
+        for gu, items in raw_by_ym_gu[ym].items():
+            if not items:
+                continue
+            prices = [x["price"] for x in items]
+            raw_gu_med.setdefault(gu, {})[ym] = (int(round(statistics.median(prices))), len(prices))
+
+            by_unit: dict[str, list[int]] = {}
+            by_dong: dict[str, list[int]] = {}
+            for x in items:
+                by_unit.setdefault(x["ukey"], []).append(x["price"])
+                if x["dong"]:
+                    by_dong.setdefault(x["dong"], []).append(x["price"])
+
+            for ukey, u_prices in by_unit.items():
+                unit_hist.setdefault((gu, ukey), {})[ym_i] = float(statistics.median(u_prices))
+            for dong, d_prices in by_dong.items():
+                raw_dong_med.setdefault(gu, {}).setdefault(dong, {})[ym] = (
+                    int(round(statistics.median(d_prices))),
+                    len(d_prices),
+                )
+
+    # 2) 월별 반복매매 쌍(pair) 매칭 → 월간 기하 변동률 수집
+    seoul_pairs: dict[str, list[float]] = {ym: [] for ym in fetched_yms}
+    gu_pairs: dict[str, dict[str, list[float]]] = {}
+    dong_pairs: dict[str, dict[str, dict[str, list[float]]]] = {}
+
+    for ym in fetched_yms:
+        ym_i = ym_to_int(ym)
+        for gu, items in raw_by_ym_gu[ym].items():
+            for x in items:
+                hist = unit_hist.get((gu, x["ukey"]))
+                if not hist:
+                    continue
+                # 직전 1~12개월 내 가장 최근 거래 탐색
+                prev_price = None
+                gap = 0
+                for back in range(1, RS_LOOKBACK_MONTHS + 1):
+                    p_prev = hist.get(ym_i - back)
+                    if p_prev and p_prev > 0:
+                        prev_price = p_prev
+                        gap = back
+                        break
+                if prev_price is None or gap <= 0:
+                    continue
+                ratio = x["price"] / prev_price
+                if ratio <= 0:
+                    continue
+                g_month = (ratio ** (1.0 / gap)) - 1.0
+                if -RS_PAIR_MAX_MONTHLY_CHG <= g_month <= RS_PAIR_MAX_MONTHLY_CHG:
+                    seoul_pairs[ym].append(g_month)
+                    gu_pairs.setdefault(gu, {}).setdefault(ym, []).append(g_month)
+                    if x["dong"]:
+                        dong_pairs.setdefault(gu, {}).setdefault(x["dong"], {}).setdefault(ym, []).append(g_month)
+
+    # 3) 계층적 수축(서울 -> 구 -> 동)으로 최종 월간 변동률(bps) 계산
+    seoul_ret: dict[str, float] = {}
+    for ym in fetched_yms:
+        sp = seoul_pairs[ym]
+        seoul_ret[ym] = _clamp(statistics.median(sp), -RS_FINAL_MAX_MONTHLY_CHG, RS_FINAL_MAX_MONTHLY_CHG) if sp else 0.0
+
+    bt_type = store.setdefault("byType", {}).setdefault(type_key, {})
+    dbt_type = store.setdefault("dongsByType", {}).setdefault(type_key, {})
+    anchors_type = store.setdefault("rsAnchors", {}).setdefault(type_key, {"gu": {}, "dong": {}})
+
+    # 구별 변동률 upsert (기존 저장된 다른 월의 r_bps는 보존!)
+    gu_ret_map: dict[str, dict[str, float]] = {}  # gu -> ym -> float ret
+    for gu in SEOUL_LAWD_CD:
+        gu_ser = bt_type.setdefault(gu, {})
+        # 기존 저장된 r_bps 로드
+        existing_r: dict[str, float] = {}
+        for ym, rec in gu_ser.items():
+            if isinstance(rec, list) and len(rec) >= 3 and rec[2] is not None:
+                existing_r[ym] = rec[2] / 10000.0
+
+        # 이번에 수집된 월들의 r_bps 갱신 (단, 수집 윈도우 첫 달은 직전월 쌍이 없으므로 기존값 유지 또는 0)
+        for idx_ym, ym in enumerate(fetched_yms):
+            mc = raw_gu_med.get(gu, {}).get(ym)
+            if not mc:
+                continue
+            raw_p, cnt = mc
+            gp = gu_pairs.get(gu, {}).get(ym, [])
+            if gp or (idx_ym > 0):
+                n_g = len(gp)
+                raw_r = statistics.median(gp) if gp else seoul_ret[ym]
+                w_g = n_g / (n_g + RS_GU_SHRINK_K)
+                shrunk_r = _clamp(w_g * raw_r + (1.0 - w_g) * seoul_ret[ym], -RS_FINAL_MAX_MONTHLY_CHG, RS_FINAL_MAX_MONTHLY_CHG)
+                existing_r[ym] = shrunk_r
+            elif ym not in existing_r:
+                existing_r[ym] = 0.0
+            r_bps = int(round(existing_r[ym] * 10000))
+            gu_ser[ym] = [raw_p, cnt, r_bps]
+
+        gu_ret_map[gu] = existing_r
+
+        # 앵커 갱신 (초기 실행이거나 최신 월 갱신 시 최근 6개월 거래량 가중 중앙값으로 앵커 설정)
+        gu_anchor = anchors_type["gu"].get(gu)
+        if refresh_anchors or not gu_anchor:
+            recent_candidates = [
+                (ym, raw_gu_med[gu][ym][0], raw_gu_med[gu][ym][1])
+                for ym in sorted(raw_gu_med.get(gu, {}).keys())
+                if raw_gu_med[gu][ym][1] >= 3
+            ]
+            if not recent_candidates:
+                recent_candidates = [
+                    (ym, raw_gu_med[gu][ym][0], raw_gu_med[gu][ym][1])
+                    for ym in sorted(raw_gu_med.get(gu, {}).keys())
+                ]
+            if recent_candidates:
+                # 최신 불완전 당월(거래량 급감)을 피하기 위해 최근 6개 유효월 중 거래량 중앙값 이상인 최신월을 앵커 시점으로
+                tail6 = recent_candidates[-6:]
+                anchor_p = int(round(_weighted_median([(p, math.sqrt(c)) for _, p, c in tail6])))
+                med_c = statistics.median([c for _, _, c in tail6])
+                anchor_ym = tail6[-1][0]
+                for ym_c, _, c_c in reversed(tail6):
+                    if c_c >= med_c * 0.5:
+                        anchor_ym = ym_c
+                        break
+                if anchor_p > 0:
+                    gu_anchor = [anchor_ym, anchor_p]
+                    anchors_type["gu"][gu] = gu_anchor
+
+        # 구 시계열 전체를 앵커 기준 양방향 체인 연결
+        if gu_anchor and gu_ser:
+            a_ym, a_p = gu_anchor
+            all_yms = sorted(set(gu_ser.keys()) | {a_ym})
+            ym_min_i = ym_to_int(all_yms[0])
+            ym_max_i = ym_to_int(all_yms[-1])
+            a_i = ym_to_int(a_ym)
+            chained: dict[int, float] = {a_i: float(a_p)}
+            # Forward
+            for t in range(a_i + 1, ym_max_i + 1):
+                ym_t = int_to_ym(t)
+                r = existing_r.get(ym_t, 0.0)
+                chained[t] = chained[t - 1] * (1.0 + r)
+            # Backward
+            for t in range(a_i - 1, ym_min_i - 1, -1):
+                ym_next = int_to_ym(t + 1)
+                r_next = existing_r.get(ym_next, 0.0)
+                denom = max(0.5, 1.0 + r_next)
+                chained[t] = chained[t + 1] / denom
+
+            for ym, rec in list(gu_ser.items()):
+                ci = ym_to_int(ym)
+                if ci in chained and rec[1] > 0:
+                    cp = int(round(chained[ci]))
+                    gu_ser[ym] = [cp, rec[1], rec[2]]
+
+        # apt_sale이면 store["monthly"][gu]에도 체인 지수 가격(p) + 원본 중앙값(q) 동기화
+        if type_key == "apt_sale":
+            for ym, rec in gu_ser.items():
+                mi = ensure_month_slot(store, ym)
+                m = store["monthly"][gu]
+                m["p"][mi] = rec[0]
+                raw_q = raw_gu_med.get(gu, {}).get(ym, (None, 0))[0]
+                if raw_q:
+                    m["q"][mi] = raw_q
+                elif m["q"][mi] is None:
+                    m["q"][mi] = rec[0]
+                m["c"][mi] = rec[1]
+
+    # 4) 동별 변동률 수축(동 → 구) 및 양방향 체인 연결
+    for gu in SEOUL_LAWD_CD:
+        gu_dongs_ser = dbt_type.setdefault(gu, {})
+        gu_r = gu_ret_map.get(gu, {})
+        gu_anchor_p = anchors_type["gu"].get(gu, [None, None])[1]
+        dong_anchors_gu = anchors_type["dong"].setdefault(gu, {})
+
+        all_dong_names = set(gu_dongs_ser.keys()) | set(raw_dong_med.get(gu, {}).keys())
+        for dong in all_dong_names:
+            d_ser = gu_dongs_ser.setdefault(dong, {})
+            existing_dr: dict[str, float] = {}
+            for ym, rec in d_ser.items():
+                if isinstance(rec, list) and len(rec) >= 3 and rec[2] is not None:
+                    existing_dr[ym] = rec[2] / 10000.0
+
+            d_raw_map = raw_dong_med.get(gu, {}).get(dong, {})
+            for idx_ym, ym in enumerate(fetched_yms):
+                mc = d_raw_map.get(ym)
+                if not mc:
+                    continue
+                raw_p, cnt = mc
+                dp = dong_pairs.get(gu, {}).get(dong, {}).get(ym, [])
+                g_ret = gu_r.get(ym, 0.0)
+                if dp or (idx_ym > 0):
+                    n_d = len(dp)
+                    raw_r = statistics.median(dp) if dp else g_ret
+                    w_d = n_d / (n_d + RS_DONG_SHRINK_K)
+                    shrunk_r = _clamp(w_d * raw_r + (1.0 - w_d) * g_ret, -RS_FINAL_MAX_MONTHLY_CHG, RS_FINAL_MAX_MONTHLY_CHG)
+                    existing_dr[ym] = shrunk_r
+                elif ym not in existing_dr:
+                    existing_dr[ym] = g_ret
+                r_bps = int(round(existing_dr[ym] * 10000))
+                d_ser[ym] = [raw_p, cnt, r_bps]
+
+            # 동 앵커 설정 (최근 6개월 거래량 가중 중앙값, 총 표본 < 8건이면 구 앵커와 수축 혼합)
+            d_anchor = dong_anchors_gu.get(dong)
+            if (refresh_anchors or not d_anchor) and d_raw_map:
+                rc = [(ym, d_raw_map[ym][0], d_raw_map[ym][1]) for ym in sorted(d_raw_map.keys())][-6:]
+                tot_c = sum(c for _, _, c in rc)
+                raw_ap = _weighted_median([(p, math.sqrt(c)) for _, p, c in rc])
+                if raw_ap > 0:
+                    if gu_anchor_p and tot_c < 8:
+                        w_lvl = tot_c / (tot_c + 4.0)
+                        raw_ap = w_lvl * raw_ap + (1.0 - w_lvl) * gu_anchor_p
+                    a_ym = rc[-1][0]
+                    d_anchor = [a_ym, int(round(raw_ap))]
+                    dong_anchors_gu[dong] = d_anchor
+
+            if d_anchor and d_ser:
+                a_ym, a_p = d_anchor
+                all_yms = sorted(set(d_ser.keys()) | {a_ym})
+                ym_min_i = ym_to_int(all_yms[0])
+                ym_max_i = ym_to_int(all_yms[-1])
+                a_i = ym_to_int(a_ym)
+                chained: dict[int, float] = {a_i: float(a_p)}
+                for t in range(a_i + 1, ym_max_i + 1):
+                    ym_t = int_to_ym(t)
+                    r = existing_dr.get(ym_t, gu_r.get(ym_t, 0.0))
+                    chained[t] = chained[t - 1] * (1.0 + r)
+                for t in range(a_i - 1, ym_min_i - 1, -1):
+                    ym_next = int_to_ym(t + 1)
+                    r_next = existing_dr.get(ym_next, gu_r.get(ym_next, 0.0))
+                    denom = max(0.5, 1.0 + r_next)
+                    chained[t] = chained[t + 1] / denom
+
+                for ym, rec in list(d_ser.items()):
+                    ci = ym_to_int(ym)
+                    if ci in chained and rec[1] > 0:
+                        d_ser[ym] = [int(round(chained[ci])), rec[1], rec[2]]
+
+
+def upsert_and_smooth_non_apt(
+    store: dict,
+    type_key: str,
+    raw_by_ym_gu: dict[str, dict[str, list[dict]]],
+):
+    """
+    오피스텔·빌라: 원본 중앙값(raw_p)을 3번째 원소로 보존하면서
+    3개월 거래량 가중 이동평균 + 소표본 동 구 추세 수축 보정을 재계산 (100% 멱등).
+    """
+    bt_type = store.setdefault("byType", {}).setdefault(type_key, {})
+    dbt_type = store.setdefault("dongsByType", {}).setdefault(type_key, {})
+
+    # 1) 이번 수집 월의 원본 중앙값 반영 ([raw_p, c, raw_p])
+    for ym, gu_map in raw_by_ym_gu.items():
+        for gu, items in gu_map.items():
+            if not items:
+                continue
+            prices = [x["price"] for x in items]
+            med = int(round(statistics.median(prices)))
+            bt_type.setdefault(gu, {})[ym] = [med, len(prices), med]
+
+            by_dong: dict[str, list[int]] = {}
+            for x in items:
+                if x["dong"]:
+                    by_dong.setdefault(x["dong"], []).append(x["price"])
+            g_dongs = dbt_type.setdefault(gu, {})
+            for dong, d_prices in by_dong.items():
+                d_med = int(round(statistics.median(d_prices)))
+                g_dongs.setdefault(dong, {})[ym] = [d_med, len(d_prices), d_med]
+
+    # 2) 구 단위 3개월 거래량 가중 스무딩 (rec[2] = raw_p 기준)
+    def _smooth_series(ser: dict, gu_smooth_ref: dict | None = None):
+        yms = sorted(ser.keys())
+        if not yms:
+            return
+        raw_map: dict[int, tuple[float, int]] = {}
+        for ym in yms:
+            rec = ser[ym]
+            raw_p = rec[2] if (isinstance(rec, list) and len(rec) >= 3 and rec[2]) else rec[0]
+            cnt = rec[1] if isinstance(rec, list) else 0
+            if raw_p and raw_p > 0 and cnt > 0:
+                raw_map[ym_to_int(ym)] = (float(raw_p), cnt)
+
+        prev_sm = None
+        prev_ym = None
+        for ym in yms:
+            rec = ser[ym]
+            yi = ym_to_int(ym)
+            if yi not in raw_map:
+                continue
+            raw_p, cnt = raw_map[yi]
+            # 3개월 윈도우 [t-2, t-1, t]
+            win_weights = [(yi - 2, 0.25), (yi - 1, 0.35), (yi, 0.40)]
+            num = 0.0
+            den = 0.0
+            c3 = 0
+            for wi, bw in win_weights:
+                if wi in raw_map:
+                    rp, rc = raw_map[wi]
+                    w = bw * math.sqrt(rc)
+                    num += rp * w
+                    den += w
+                    c3 += rc
+            sm = (num / den) if den > 0 else raw_p
+
+            # 소표본 동(3개월 합산 < 8건)이면 직전월 대비 변동률을 구 변동률 쪽으로 수축
+            if gu_smooth_ref is not None and prev_sm and prev_ym and c3 < 8:
+                g_cur = gu_smooth_ref.get(ym)
+                g_prv = gu_smooth_ref.get(prev_ym)
+                if g_cur and g_prv and g_cur[0] > 0 and g_prv[0] > 0:
+                    gu_chg = (g_cur[0] - g_prv[0]) / g_prv[0]
+                    own_chg = (sm - prev_sm) / prev_sm
+                    w_own = c3 / (c3 + 5.0)
+                    blended_chg = _clamp(w_own * own_chg + (1.0 - w_own) * gu_chg, -0.10, 0.10)
+                    sm = prev_sm * (1.0 + blended_chg)
+
+            sm_int = int(round(sm))
+            ser[ym] = [sm_int, cnt, int(round(raw_p))]
+            prev_sm = float(sm_int)
+            prev_ym = ym
+
+    for gu, gu_ser in bt_type.items():
+        _smooth_series(gu_ser, None)
+        for dong, d_ser in dbt_type.get(gu, {}).items():
+            _smooth_series(d_ser, gu_ser)
 
 
 def _run_task(ep_name: str, api_key: str, lawd_cd: str, ym: str):
@@ -283,48 +657,48 @@ def _run_task(ep_name: str, api_key: str, lawd_cd: str, ym: str):
         return ep_name, "warn", str(e)
 
 
-def plan_target_months(store: dict, mode: str, end_ym: str, explicit_start: str) -> tuple[list[str], str | None, bool]:
-    """수집할 월 리스트와 다음 backfillCursorYm, backfillComplete 여부 반환."""
+def plan_target_months(store: dict, mode: str, end_ym: str, explicit_start: str) -> tuple[list[str], str | None, bool, bool]:
+    """수집할 월 리스트, 다음 backfillCursorYm, backfillComplete, refresh_anchors 여부 반환."""
     if mode == "backfill":
-        return list(iter_ym(explicit_start, end_ym)), store.get("backfillCursorYm"), bool(store.get("backfillComplete"))
+        return list(iter_ym(explicit_start, end_ym)), store.get("backfillCursorYm"), bool(store.get("backfillComplete")), True
 
     existing_months = store.get("months", [])
-    # 1) 최초 v3 구축: 최근 14개월 수집 + 커서를 그 직전 월로 설정
+    # 1) 최초 v4 구축: 최근 14개월 수집 + 커서를 그 직전 월로 설정
     if len(existing_months) < 14:
         start_ym = shift_ym_yyyymm(end_ym, -13)
         next_cursor = shift_ym_yyyymm(start_ym, -1)
         done = next_cursor < BACKFILL_FLOOR_YM
-        print(f"[INFO] v3 초기 14개월 구축: {start_ym} ~ {end_ym} (다음 백필 커서: {next_cursor})")
-        return list(iter_ym(start_ym, end_ym)), (None if done else next_cursor), done
+        print(f"[INFO] v4 초기 14개월 반복매매 구축: {start_ym} ~ {end_ym} (다음 백필 커서: {next_cursor})")
+        return list(iter_ym(start_ym, end_ym)), (None if done else next_cursor), done, True
 
-    # 2) 최신 2개월은 항상 갱신
-    recent_2m = list(iter_ym(shift_ym_yyyymm(end_ym, -1), end_ym))
+    # 2) 최신 3개월은 항상 갱신 (반복매매 직전월 매칭 확보)
+    recent_3m = list(iter_ym(shift_ym_yyyymm(end_ym, -2), end_ym))
 
-    # 3) 2006-01까지 아직 미완료라면 1년(12개월)씩 역순 자동 백필 추가
+    # 3) 2006-01까지 아직 미완료라면 1년(12개월) + 경계 1개월 오버랩 역순 자동 백필
     if not store.get("backfillComplete"):
         cursor = store.get("backfillCursorYm")
         if not cursor:
             oldest_ym = existing_months[0].replace("-", "")
             cursor = shift_ym_yyyymm(oldest_ym, -1)
         if cursor < BACKFILL_FLOOR_YM:
-            print("[INFO] 2006-01까지 백필 완료 확인 → 최근 2개월 증분 모드로 전환합니다.")
-            return recent_2m, None, True
+            print("[INFO] 2006-01까지 백필 완료 확인 → 최근 3개월 증분 모드로 전환합니다.")
+            return recent_3m, None, True, True
         chunk_start = max(BACKFILL_FLOOR_YM, shift_ym_yyyymm(cursor, -(BACKFILL_CHUNK_MONTHS - 1)))
-        hist_months = list(iter_ym(chunk_start, cursor))
+        overlap_end = min(end_ym, shift_ym_yyyymm(cursor, 1))
+        hist_months = list(iter_ym(chunk_start, overlap_end))
         next_cursor = shift_ym_yyyymm(chunk_start, -1)
         done = next_cursor < BACKFILL_FLOOR_YM
-        print(f"[INFO] 일일 갱신({recent_2m[0]}~{recent_2m[-1]}) + 과거 1년 자동 백필({chunk_start}~{cursor})")
-        # 중복 제거 후 정렬
-        combined = sorted(set(hist_months + recent_2m))
-        return combined, (None if done else next_cursor), done
+        print(f"[INFO] 일일 갱신({recent_3m[0]}~{recent_3m[-1]}) + 과거 1년 반복매매 백필({chunk_start}~{cursor}, 경계 {overlap_end} 포함)")
+        combined = sorted(set(hist_months + recent_3m))
+        return combined, (None if done else next_cursor), done, True
 
-    # 4) 2006-01 백필 완료 이후: 최신 2개월만 갱신
-    print(f"[INFO] 2006년 백필 완료 상태 → 최근 2개월 증분 갱신: {recent_2m[0]} ~ {recent_2m[-1]}")
-    return recent_2m, None, True
+    # 4) 2006-01 백필 완료 이후: 최신 3개월만 갱신
+    print(f"[INFO] 2006년 백필 완료 상태 → 최근 3개월 증분 갱신: {recent_3m[0]} ~ {recent_3m[-1]}")
+    return recent_3m, None, True, True
 
 
 def main():
-    parser = argparse.ArgumentParser(description="국토부 서울 25개구 6종 v3 수집기 (50~115㎡ 중앙값 · 2006 점진 백필)")
+    parser = argparse.ArgumentParser(description="국토부 서울 25개구 6종 v4 하이브리드 수집기 (반복매매 지수 · 2006 점진 백필)")
     parser.add_argument("--mode", choices=["daily", "backfill"], default="daily")
     parser.add_argument("--start", default="202501", help="backfill 시작년월 (YYYYMM)")
     parser.add_argument("--end", default="", help="backfill 종료년월 (YYYYMM, 기본=당월)")
@@ -342,10 +716,15 @@ def main():
     out_path.parent.mkdir(parents=True, exist_ok=True)
     store = load_existing(out_path)
 
-    target_yms, next_cursor, will_complete = plan_target_months(store, args.mode, end_ym, args.start)
+    target_yms, next_cursor, will_complete, refresh_anchors = plan_target_months(store, args.mode, end_ym, args.start)
     total_records = 0
     ep_names = list(ENDPOINTS.keys())
     completed_all_months = True
+
+    # 이번 실행에서 수집된 원본 거래 버퍼: raw_buf[type_key][ym_dash][gu] = list[dict]
+    raw_buf: dict[str, dict[str, dict[str, list[dict]]]] = {
+        k: {} for k in (APT_SERIES_KEYS + SMOOTH_SERIES_KEYS)
+    }
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         for ym in target_yms:
@@ -365,31 +744,31 @@ def main():
                         print(f"[WARN] {ym_dash} {gu} {ep_name}: {data}")
                     continue
                 if ep_name == "apt_sale":
-                    upsert_apt_sale(store, ym_dash, gu, data)
-                    upsert_extra_type(store, "apt84_sale", ym_dash, gu, data, prefer_apt_band=False, strict_84=True)
+                    raw_buf["apt_sale"].setdefault(ym_dash, {})[gu] = _pick_items(data, prefer_apt_band=True)
+                    raw_buf["apt84_sale"].setdefault(ym_dash, {})[gu] = _pick_items(data, prefer_apt_band=False, strict_84=True)
                     ym_records += len(data)
                 elif ep_name == "offi_sale":
-                    upsert_extra_type(store, "officetel", ym_dash, gu, data, prefer_apt_band=False)
+                    raw_buf["officetel"].setdefault(ym_dash, {})[gu] = data
                     ym_records += len(data)
                 elif ep_name == "villa_sale":
-                    upsert_extra_type(store, "villa", ym_dash, gu, data, prefer_apt_band=False)
+                    raw_buf["villa"].setdefault(ym_dash, {})[gu] = data
                     ym_records += len(data)
                 elif ep_name == "apt_rent":
                     j_items, w_items = data
-                    upsert_extra_type(store, "apt_jeonse", ym_dash, gu, j_items, prefer_apt_band=True)
-                    upsert_extra_type(store, "apt_wolse", ym_dash, gu, w_items, prefer_apt_band=True)
-                    upsert_extra_type(store, "apt84_jeonse", ym_dash, gu, j_items, prefer_apt_band=False, strict_84=True)
-                    upsert_extra_type(store, "apt84_wolse", ym_dash, gu, w_items, prefer_apt_band=False, strict_84=True)
+                    raw_buf["apt_jeonse"].setdefault(ym_dash, {})[gu] = _pick_items(j_items, prefer_apt_band=True)
+                    raw_buf["apt_wolse"].setdefault(ym_dash, {})[gu] = _pick_items(w_items, prefer_apt_band=True)
+                    raw_buf["apt84_jeonse"].setdefault(ym_dash, {})[gu] = _pick_items(j_items, prefer_apt_band=False, strict_84=True)
+                    raw_buf["apt84_wolse"].setdefault(ym_dash, {})[gu] = _pick_items(w_items, prefer_apt_band=False, strict_84=True)
                     ym_records += len(j_items) + len(w_items)
                 elif ep_name == "offi_rent":
                     j_items, w_items = data
-                    upsert_extra_type(store, "officetel_jeonse", ym_dash, gu, j_items, prefer_apt_band=False)
-                    upsert_extra_type(store, "officetel_wolse", ym_dash, gu, w_items, prefer_apt_band=False)
+                    raw_buf["officetel_jeonse"].setdefault(ym_dash, {})[gu] = j_items
+                    raw_buf["officetel_wolse"].setdefault(ym_dash, {})[gu] = w_items
                     ym_records += len(j_items) + len(w_items)
                 elif ep_name == "villa_rent":
                     j_items, w_items = data
-                    upsert_extra_type(store, "villa_jeonse", ym_dash, gu, j_items, prefer_apt_band=False)
-                    upsert_extra_type(store, "villa_wolse", ym_dash, gu, w_items, prefer_apt_band=False)
+                    raw_buf["villa_jeonse"].setdefault(ym_dash, {})[gu] = j_items
+                    raw_buf["villa_wolse"].setdefault(ym_dash, {})[gu] = w_items
                     ym_records += len(j_items) + len(w_items)
 
             total_records += ym_records
@@ -402,13 +781,21 @@ def main():
     if total_records == 0:
         raise SystemExit("[ERROR] 수집된 실거래 건수가 0건입니다. 기존 파일을 덮어쓰지 않고 종료합니다.")
 
+    # 하이브리드 지수 계산: 아파트 6종 = 반복매매 지수, 오피스텔/빌라 6종 = 3개월 거래량 가중 보정
+    print("[INDEX] 아파트 6종 반복매매 지수 + 오피스텔/빌라 3개월 가중 보정 계산 중...")
+    for tk in APT_SERIES_KEYS:
+        apply_repeat_sales_for_apt_series(store, tk, raw_buf[tk], refresh_anchors=refresh_anchors)
+    for tk in SMOOTH_SERIES_KEYS:
+        upsert_and_smooth_non_apt(store, tk, raw_buf[tk])
+
     if completed_all_months:
         store["backfillCursorYm"] = next_cursor
         store["backfillComplete"] = will_complete
     store["normalized84"] = True
     store["medianMode"] = True
+    store["indexMethod"] = "repeat-sales-hybrid"
     store["aptAreaBand"] = "50-115"
-    store["schemaVersion"] = 3
+    store["schemaVersion"] = 4
     store["generated"] = kst_now.strftime("%Y-%m-%d")
     store["updatedAtKst"] = kst_now.strftime("%Y-%m-%d %H:%M KST")
     out_path.write_text(json.dumps(store, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
