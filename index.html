@@ -2244,10 +2244,10 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     function getActiveLiveByTypeKey() {
       const pf = state.propertyFilter;
       const dt = state.dealType;
-      if (dt === 'wolse') return null;
-      if (pf === 'officetel') return dt === 'jeonse' ? 'officetel_jeonse' : 'officetel';
-      if (pf === 'villa') return dt === 'jeonse' ? 'villa_jeonse' : 'villa';
+      if (pf === 'officetel') return dt === 'jeonse' ? 'officetel_jeonse' : dt === 'wolse' ? 'officetel_wolse' : 'officetel';
+      if (pf === 'villa') return dt === 'jeonse' ? 'villa_jeonse' : dt === 'wolse' ? 'villa_wolse' : 'villa';
       if (dt === 'jeonse') return 'apt_jeonse';
+      if (dt === 'wolse') return 'apt_wolse';
       return null; // apt/all + sale uses MOLIT_SEOUL_MONTHLY
     }
 
@@ -2380,9 +2380,73 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       return String(name || '')
         .trim()
         .replace(/\s+/g, '')
+        .replace(/본동$/g, '동')
         .replace(/제?(\d+)(동)$/g, '$2')
         .replace(/(\d+가)\d+동$/g, '$1');
     }
+
+    // 서울 공식 행정동(지도) -> 법정동(국토부 실거래가 umdNm) 매핑 테이블
+    const HJD_TO_BJD = {
+      // 관악구 (21개 행정동 -> 봉천동 / 신림동 / 남현동)
+      '관악구|보라매동': ['봉천동'], '관악구|청림동': ['봉천동'], '관악구|행운동': ['봉천동'],
+      '관악구|낙성대동': ['봉천동'], '관악구|중앙동': ['봉천동'], '관악구|인헌동': ['봉천동'],
+      '관악구|은천동': ['봉천동'], '관악구|성현동': ['봉천동'], '관악구|청룡동': ['봉천동'],
+      '관악구|서원동': ['신림동'], '관악구|신원동': ['신림동'], '관악구|서림동': ['신림동'],
+      '관악구|신사동': ['신림동'], '관악구|난향동': ['신림동'], '관악구|조원동': ['신림동'],
+      '관악구|대학동': ['신림동'], '관악구|난곡동': ['신림동'], '관악구|삼성동': ['신림동'],
+      '관악구|미성동': ['신림동'], '관악구|남현동': ['남현동'], '관악구|신림동': ['신림동'],
+      // 중구
+      '중구|다산동': ['신당동'], '중구|약수동': ['신당동'], '중구|청구동': ['신당동'], '중구|동화동': ['신당동'],
+      '중구|광희동': ['광희동1가', '광희동2가', '쌍림동', '오장동'],
+      '중구|회현동': ['회현동1가', '회현동2가', '남대문로5가', '순화동'],
+      // 종로구
+      '종로구|청운효자동': ['청운동', '신교동', '궁정동', '효자동', '옥인동'],
+      '종로구|교남동': ['평동', '홍파동', '교남동', '송월동'],
+      '종로구|사직동': ['사직동', '내자동', '필운동', '체부동', '신문로2가'],
+      '종로구|부암동': ['부암동', '홍지동', '신영동'],
+      '종로구|종로1·2·3·4가동': ['익선동', '인의동', '낙원동', '종로1가', '종로2가', '종로3가', '종로4가'],
+      '종로구|혜화동': ['명륜1가', '명륜2가', '명륜3가', '명륜4가', '혜화동'],
+      // 성동구
+      '성동구|왕십리도선동': ['하왕십리동', '도선동', '홍익동'],
+      '성동구|왕십리2동': ['하왕십리동'],
+      '성동구|금호1가동': ['금호동1가'], '성동구|금호2·3가동': ['금호동2가', '금호동3가'], '성동구|금호4가동': ['금호동4가'],
+      '성동구|성수1가1동': ['성수동1가'], '성동구|성수1가2동': ['성수동1가'],
+      '성동구|성수2가1동': ['성수동2가'], '성동구|성수2가3동': ['성수동2가'],
+      // 용산구
+      '용산구|한강로동': ['한강로1가', '한강로2가', '한강로3가', '용산동3가', '용산동5가'],
+      '용산구|원효로1동': ['원효로1가', '원효로2가', '문배동', '신계동'],
+      '용산구|원효로2동': ['원효로3가', '원효로4가', '산천동', '신창동', '청암동'],
+      '용산구|용산2가동': ['용산동2가', '용산동4가'],
+      // 영등포구
+      '영등포구|여의동': ['여의도동'],
+      '영등포구|영등포본동': ['신길동', '영등포동'],
+      '영등포구|영등포동': ['영등포동', '영등포동1가', '영등포동2가', '영등포동3가', '영등포동4가', '영등포동5가', '영등포동6가', '영등포동7가', '영등포동8가'],
+      '영등포구|당산1동': ['당산동', '당산동1가', '당산동2가', '당산동3가'],
+      '영등포구|당산2동': ['당산동4가', '당산동5가', '당산동6가'],
+      '영등포구|양평1동': ['양평동1가', '양평동2가', '양평동3가'],
+      '영등포구|양평2동': ['양평동4가', '양평동5가', '양평동6가'],
+      '영등포구|문래동': ['문래동1가', '문래동2가', '문래동3가', '문래동4가', '문래동5가', '문래동6가'],
+      // 성북구
+      '성북구|월곡1동': ['하월곡동'], '성북구|월곡2동': ['상월곡동', '하월곡동'],
+      '성북구|안암동': ['안암동1가', '안암동2가', '안암동3가', '안암동4가', '안암동5가'],
+      '성북구|보문동': ['보문동1가', '보문동2가', '보문동3가', '보문동4가', '보문동5가', '보문동6가', '보문동7가'],
+      '성북구|삼선동': ['삼선동1가', '삼선동2가', '삼선동3가', '삼선동4가', '삼선동5가'],
+      '성북구|동선동': ['동선동1가', '동선동2가', '동선동3가', '동선동4가', '동선동5가', '동소문동4가', '동소문동6가', '동소문동7가'],
+      // 송파구 · 마포구 · 서대문구 · 동대문구 · 강서구 · 강남구 · 강동구 · 동작구
+      '송파구|오륜동': ['방이동'], '송파구|위례동': ['장지동', '거여동'], '송파구|잠실본동': ['잠실동'],
+      '송파구|잠실4동': ['신천동'], '송파구|잠실6동': ['신천동'],
+      '마포구|서강동': ['창전동', '상수동', '하중동', '신정동', '당인동'],
+      '마포구|용강동': ['용강동', '토정동', '마포동', '도화동'],
+      '서대문구|신촌동': ['창천동', '대현동', '대신동', '봉원동'],
+      '서대문구|충현동': ['충정로2가', '충정로3가', '합동', '미근동', '북아현동'],
+      '서대문구|천연동': ['천연동', '냉천동', '영천동', '현저동', '옥천동'],
+      '동대문구|용신동': ['용두동', '신설동'],
+      '강서구|우장산동': ['내발산동', '화곡동'], '강서구|발산1동': ['내발산동', '마곡동'],
+      '강남구|일원본동': ['일원동', '수서동'], '강남구|개포3동': ['일원동', '개포동'],
+      '강동구|강일동': ['강일동', '상일동'],
+      '동작구|노량진1동': ['노량진동', '본동'], '동작구|노량진2동': ['노량진동'],
+      '동작구|상도1동': ['상도동', '상도1동'], '동작구|사당1동': ['사당동'], '동작구|사당2동': ['사당동', '동작동'],
+    };
 
     function dongNameHash(str) {
       let h = 2166136261;
@@ -2393,24 +2457,72 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       return ((h >>> 0) % 1000) / 1000;
     }
 
-    function findLiveDongSeries(gu, dongName) {
-      const liveGu = (typeof window !== 'undefined' && window.MOLIT_SEOUL_DONGS_LIVE) ? window.MOLIT_SEOUL_DONGS_LIVE[gu] : null;
+    function mergeDongSeriesList(seriesList) {
+      if (!seriesList.length) return null;
+      if (seriesList.length === 1) return seriesList[0];
+      const byYm = {};
+      seriesList.forEach((s) => {
+        Object.entries(s || {}).forEach(([ym, rec]) => {
+          if (!rec || !(rec.p > 0) || !(rec.c > 0)) return;
+          if (!byYm[ym]) byYm[ym] = { sumP: 0, sumQ: 0, c: 0 };
+          byYm[ym].sumP += rec.p * rec.c;
+          byYm[ym].sumQ += (rec.q || rec.p) * rec.c;
+          byYm[ym].c += rec.c;
+        });
+      });
+      const merged = {};
+      Object.entries(byYm).forEach(([ym, agg]) => {
+        if (agg.c > 0) {
+          merged[ym] = { p: Math.round(agg.sumP / agg.c), q: Math.round(agg.sumQ / agg.c), c: agg.c };
+        }
+      });
+      return Object.keys(merged).length ? merged : null;
+    }
+
+    function findLiveDongSeries(gu, dongName, typeKey = null) {
+      const key = typeKey || 'apt_sale';
+      let liveGu = (typeof window !== 'undefined' && window.MOLIT_SEOUL_DONGS_BYTYPE_LIVE?.[key])
+        ? window.MOLIT_SEOUL_DONGS_BYTYPE_LIVE[key][gu]
+        : null;
+      if (!liveGu && key === 'apt_sale' && typeof window !== 'undefined' && window.MOLIT_SEOUL_DONGS_LIVE) {
+        liveGu = window.MOLIT_SEOUL_DONGS_LIVE[gu];
+      }
       if (!liveGu) return null;
       if (liveGu[dongName]) return liveGu[dongName];
-      const base = normalizeDongBase(dongName);
-      for (const [k, v] of Object.entries(liveGu)) {
-        if (normalizeDongBase(k) === base) return v;
+      const mapped = HJD_TO_BJD[`${gu}|${dongName}`];
+      if (mapped && mapped.length) {
+        const list = mapped.map((b) => liveGu[b]).filter(Boolean);
+        if (list.length) return mergeDongSeriesList(list);
       }
-      return null;
+      const base = normalizeDongBase(dongName);
+      if (liveGu[base]) return liveGu[base];
+      // Prefix match for N가 legal dongs (e.g. '당산동' -> '당산동1가'..'당산동6가')
+      const matched = [];
+      for (const [k, v] of Object.entries(liveGu)) {
+        if (normalizeDongBase(k) === base || k.startsWith(base)) matched.push(v);
+      }
+      return matched.length ? mergeDongSeriesList(matched) : null;
     }
 
     function getMetricForDongName(gu, dongName, guAvg, propDongMap) {
-      if (state.heatmapMetric === 'jeonseRatio') return null;
-      if (state.propertyFilter !== 'all' && state.propertyFilter !== 'apt') return null;
-      const series = findLiveDongSeries(gu, dongName);
+      const asOfYm = TIMELAPSE_MONTHS[state.timelapseIdx];
+      const pf = state.propertyFilter;
+      if (state.heatmapMetric === 'jeonseRatio') {
+        const saleKey = pf === 'officetel' ? 'officetel' : pf === 'villa' ? 'villa' : 'apt_sale';
+        const jeonseKey = pf === 'officetel' ? 'officetel_jeonse' : pf === 'villa' ? 'villa_jeonse' : 'apt_jeonse';
+        const sSeries = findLiveDongSeries(gu, dongName, saleKey);
+        const jSeries = findLiveDongSeries(gu, dongName, jeonseKey);
+        const sRec = sSeries?.[asOfYm];
+        const jRec = jSeries?.[asOfYm];
+        if (sRec && sRec.p > 0 && sRec.c > 0 && jRec && jRec.p > 0 && jRec.c > 0) {
+          return Number(((jRec.p / sRec.p) * 100).toFixed(1));
+        }
+        return null;
+      }
+      const activeKey = getActiveLiveByTypeKey() || 'apt_sale';
+      const series = findLiveDongSeries(gu, dongName, activeKey);
       if (series) {
         const yms = Object.keys(series).sort();
-        const asOfYm = TIMELAPSE_MONTHS[state.timelapseIdx];
         const curRec = series[asOfYm];
         const curP = curRec && curRec.p > 0 && curRec.c > 0 ? curRec.p : null;
         if (curP !== null) {
@@ -2418,7 +2530,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           const curV = toDisp(curP, asOfYm);
           if (state.heatmapMetric === 'peak') {
             const validYms = yms.filter((ym) => ym <= asOfYm && series[ym]?.p > 0 && series[ym]?.c > 0);
-            if (validYms.length >= 2) {
+            if (validYms.length >= 1) {
               let peakV = 0;
               validYms.forEach((ym) => {
                 const v = toDisp(series[ym].p, ym);
@@ -2427,7 +2539,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
               if (peakV > 0) return Number((((curV - peakV) / peakV) * 100).toFixed(1));
             }
           } else if (state.heatmapMetric === 'change') {
-            const win = getActiveChangeWindow();
+            const win = getActiveChangeWindow(asOfYm);
             const baseRec = series[win.startYm];
             if (baseRec && baseRec.p > 0 && baseRec.c > 0) {
               const baseV = toDisp(baseRec.p, win.startYm);
@@ -2441,19 +2553,24 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     }
 
     function computeDongStats(gu, distStatsOverride = null) {
-      // Official MOLIT data is aggregated at 25-district (구) level only.
-      // Rather than fabricating per-dong estimates, mark every dong honestly as null ('자료없음').
       const allDongNames = Array.from(new Set(
         (typeof SEOUL_GEO_BUNDLE !== 'undefined' && Array.isArray(SEOUL_GEO_BUNDLE?.dongs))
           ? SEOUL_GEO_BUNDLE.dongs.filter((x) => x.gu === gu).map((x) => x.d)
           : []
       ));
-      return allDongNames.map((dong) => ({
-        dong,
-        avgVal: null,
-        count: 0,
-        noData: true,
-      }));
+      const asOfYm = TIMELAPSE_MONTHS[state.timelapseIdx];
+      const activeKey = getActiveLiveByTypeKey() || 'apt_sale';
+      return allDongNames.map((dong) => {
+        const val = getMetricForDongName(gu, dong, null, null);
+        const series = findLiveDongSeries(gu, dong, activeKey);
+        const cnt = (series && series[asOfYm] && series[asOfYm].c) ? series[asOfYm].c : 0;
+        return {
+          dong,
+          avgVal: val,
+          count: cnt,
+          noData: val === null,
+        };
+      });
     }
 
     // =========================================================================
@@ -4936,13 +5053,13 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const molit = (typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
       const byType = (typeof window !== 'undefined' && window.MOLIT_SEOUL_BYTYPE_LIVE) ? window.MOLIT_SEOUL_BYTYPE_LIVE : null;
 
-      if (liveTypeKey) {
-        pushSeriesMap(byType?.[liveTypeKey]?.[gu]);
-      } else if (scope === 'dong' && dong) {
-        const dongSeries = findLiveDongSeries(gu, dong);
+      if (scope === 'dong' && dong) {
+        const dongSeries = findLiveDongSeries(gu, dong, liveTypeKey || 'apt_sale');
         if (dongSeries) {
           pushSeriesMap(dongSeries);
         }
+      } else if (liveTypeKey) {
+        pushSeriesMap(byType?.[liveTypeKey]?.[gu]);
       } else if (molit) {
         const months = molit.months;
         const mData = molit.monthly[gu];
@@ -4976,7 +5093,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             const ym = (t.date || '').slice(0, 7);
             const rawP = t.price || t.dealPrice || 0;
             if (!ym || !rawP) return;
-            const normPrice = Math.max(500, Math.round(rawP * (84.0 / Math.max(20, t.area || 84.0)) * dongScale));
+            const normPrice = Math.max(500, Math.round(rawP * (84.0 / Math.max(20, t.area || 84.0))));
             if (!monthBuckets.has(ym)) monthBuckets.set(ym, []);
             monthBuckets.get(ym).push({ date: t.date, price: normPrice });
           });
@@ -6111,6 +6228,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             });
           }
           if (payload.dongs) window.MOLIT_SEOUL_DONGS_LIVE = payload.dongs;
+          if (payload.dongsByType) window.MOLIT_SEOUL_DONGS_BYTYPE_LIVE = payload.dongsByType;
           if (payload.byType) window.MOLIT_SEOUL_BYTYPE_LIVE = payload.byType;
           // Auto-advance default month to latest live month with sufficient Seoul-wide volume (>= 800건)
           let bestLiveYm = null;

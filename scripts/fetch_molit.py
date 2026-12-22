@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
 """
-국토교통부 실거래가 Open API 통합 수집기 (富차트 전용 · 6개 API 전체 지원)
-- 환경변수 MOLIT_API_KEY (공공데이터포털 일반 인증키 1개로 6개 API 전부 호출)
-- 수집 대상:
-  1) 아파트 매매 (구별 + 법정동별 월평균/중앙값/건수)
-  2) 아파트 전월세 (구별 전세 보증금 → 실제 전세가율 계산)
-  3) 오피스텔 매매 / 전월세
-  4) 연립다세대(빌라) 매매 / 전월세
-- 출력: data/molit_seoul_live.json (index.html 자동 로드)
-
-사용 예시:
-  export MOLIT_API_KEY="발급받은_인증키"
-  python3 scripts/fetch_molit.py --mode daily
-  python3 scripts/fetch_molit.py --mode backfill --start 202401 --end 202612
+국토교통부 실거래가 Open API 통합 수집기 (富차트 전용 · 6개 API 전체 × 구·동별 × 매매·전세·월세 × 84㎡ 환산)
+- 환경변수 MOLIT_API_KEY (공공데이터포털 공통 인증키 1개로 6개 API 전부 호출)
+- 아파트·오피스텔·연립다세대(빌라) 매매·전세·월세 전부 구별(byType) + 동별(dongsByType) 집계
+- 모든 거래에 전용면적 84㎡(국민평형) 환산 적용 (소형/대형 평형 섞임 왜곡 원천 차단)
+- 최초 실행(또는 구버전/동별 미포함 파일 교체) 시 자동으로 최근 14개월 수집
+  → 2026-11 / 2026-12 모두 전월대비 · 전년대비 · 전고점 대비 · 전세가율 · 동별 차트 즉시 작동
+- 이후 매일 실행 시에는 최근 2개월만 갱신 (300회/일)
 """
 
 import argparse
@@ -55,13 +49,20 @@ def iter_ym(start_ym: str, end_ym: str):
             m = 1
 
 
-def fetch_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str, rent_only_jeonse: bool = False) -> list[dict]:
+def shift_ym_yyyymm(ym: str, delta_months: int) -> str:
+    y, m = int(ym[:4]), int(ym[4:6])
+    total = y * 12 + (m - 1) + delta_months
+    ny, nm = divmod(total, 12)
+    return f"{ny:04d}{nm + 1:02d}"
+
+
+def _fetch_xml(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> ET.Element:
     key_param = api_key if "%" in api_key else urllib.parse.quote(api_key, safe="")
     url = (
         f"{endpoint}?serviceKey={key_param}"
         f"&LAWD_CD={lawd_cd}&DEAL_YMD={deal_ymd}&pageNo=1&numOfRows=9999"
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/2.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/3.0"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         raw = resp.read()
     root = ET.fromstring(raw)
@@ -69,47 +70,105 @@ def fetch_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str, rent_o
     if code not in ("00", "000", ""):
         msg = (root.findtext(".//resultMsg") or "Unknown API error").strip()
         raise RuntimeError(f"MOLIT API Error ({code}): {msg}")
+    return root
+
+
+def _parse_area(area_str: str) -> float:
+    try:
+        return float(area_str) if area_str else 84.0
+    except ValueError:
+        return 84.0
+
+
+def fetch_sale_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> list[dict]:
+    root = _fetch_xml(endpoint, api_key, lawd_cd, deal_ymd)
     items = []
     for item in root.findall(".//item"):
-        cancel = (item.findtext("cdealType") or "").strip()
-        if cancel:
+        if (item.findtext("cdealType") or "").strip():
             continue
-        if rent_only_jeonse:
-            mrent = (item.findtext("monthlyRent") or "0").replace(",", "").strip()
-            if mrent.isdigit() and int(mrent) > 0:
-                continue  # 월세 제외, 순수 전세만 집계
-        amt_str = (item.findtext("dealAmount") or item.findtext("deposit") or "").replace(",", "").strip()
-        area_str = (item.findtext("excluUseAr") or "").replace(",", "").strip()
+        amt_str = (item.findtext("dealAmount") or "").replace(",", "").strip()
+        area = _parse_area((item.findtext("excluUseAr") or "").replace(",", "").strip())
         dong = (item.findtext("umdNm") or "").strip()
         if amt_str.isdigit():
             val = int(amt_str)
-            try:
-                area = float(area_str) if area_str else 84.0
-            except ValueError:
-                area = 84.0
-            # 전용면적 84㎡(국평) 기준 환산 — 소형/대형 평형 섞임에 따른 -69% 왜곡 원천 차단
             if val > 0 and area >= 12.0:
                 norm84 = int(round(val * (84.0 / area)))
                 items.append({"price": norm84, "dong": dong})
     return items
 
 
-def load_existing(out_path: Path) -> dict:
-    if out_path.exists():
-        try:
-            data = json.loads(out_path.read_text(encoding="utf-8"))
-            data.setdefault("dongs", {})
-            data.setdefault("byType", {})
-            return data
-        except Exception:
-            pass
+def fetch_rent_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> tuple[list[dict], list[dict]]:
+    """단일 전월세 API 호출로 순수 전세(monthlyRent==0)와 월세(monthlyRent>0)를 동시에 분리 수집."""
+    root = _fetch_xml(endpoint, api_key, lawd_cd, deal_ymd)
+    jeonse_items = []
+    wolse_items = []
+    for item in root.findall(".//item"):
+        if (item.findtext("cdealType") or "").strip():
+            continue
+        dep_str = (item.findtext("deposit") or "").replace(",", "").strip()
+        mrent_str = (item.findtext("monthlyRent") or "0").replace(",", "").strip()
+        area = _parse_area((item.findtext("excluUseAr") or "").replace(",", "").strip())
+        dong = (item.findtext("umdNm") or "").strip()
+        if area < 12.0:
+            continue
+        mrent = int(mrent_str) if mrent_str.isdigit() else 0
+        dep = int(dep_str) if dep_str.isdigit() else 0
+        if mrent == 0 and dep > 0:
+            norm84 = int(round(dep * (84.0 / area)))
+            jeonse_items.append({"price": norm84, "dong": dong})
+        elif mrent > 0:
+            norm84_rent = int(round(mrent * (84.0 / area)))
+            if norm84_rent > 0:
+                wolse_items.append({"price": norm84_rent, "dong": dong})
+    return jeonse_items, wolse_items
+
+
+def fresh_store() -> dict:
     return {
-        "source": "국토교통부 실거래가 공개시스템 Open API (6종 원본 자동 집계)",
+        "source": "국토교통부 실거래가 공개시스템 Open API (6종 · 구/동별 매매·전세·월세 · 84㎡ 환산 원본)",
+        "normalized84": True,
+        "schemaVersion": 2,
         "months": [],
         "monthly": {gu: {"p": [], "q": [], "c": []} for gu in SEOUL_LAWD_CD},
         "dongs": {},
         "byType": {},
+        "dongsByType": {},
     }
+
+
+def load_existing(out_path: Path) -> dict:
+    if out_path.exists():
+        try:
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            if data.get("normalized84") is not True or data.get("schemaVersion", 0) < 2:
+                print("[INFO] 구버전 데이터 감지 → 6종 구/동별 84㎡ 환산 기준으로 깨끗이 재구축합니다.")
+                return fresh_store()
+            data.setdefault("dongs", {})
+            data.setdefault("byType", {})
+            data.setdefault("dongsByType", {})
+            return data
+        except Exception:
+            pass
+    return fresh_store()
+
+
+def _upsert_dongs_for_type(store: dict, type_key: str, ym_dash: str, gu: str, items: list[dict]):
+    by_dong: dict[str, list[int]] = {}
+    for x in items:
+        if x["dong"]:
+            by_dong.setdefault(x["dong"], []).append(x["price"])
+    if not by_dong:
+        return
+    gu_dongs = store.setdefault("dongsByType", {}).setdefault(type_key, {}).setdefault(gu, {})
+    for d_name, d_prices in by_dong.items():
+        rec = {
+            "p": int(round(sum(d_prices) / len(d_prices))),
+            "q": int(round(statistics.median(d_prices))),
+            "c": len(d_prices),
+        }
+        gu_dongs.setdefault(d_name, {})[ym_dash] = rec
+        if type_key == "apt_sale":
+            store.setdefault("dongs", {}).setdefault(gu, {}).setdefault(d_name, {})[ym_dash] = rec
 
 
 def upsert_apt_sale(store: dict, ym_dash: str, gu: str, items: list[dict]):
@@ -131,18 +190,7 @@ def upsert_apt_sale(store: dict, ym_dash: str, gu: str, items: list[dict]):
         m["p"][idx] = int(round(sum(prices) / len(prices)))
         m["q"][idx] = int(round(statistics.median(prices)))
         m["c"][idx] = len(prices)
-
-        by_dong: dict[str, list[int]] = {}
-        for x in items:
-            if x["dong"]:
-                by_dong.setdefault(x["dong"], []).append(x["price"])
-        gu_dongs = store.setdefault("dongs", {}).setdefault(gu, {})
-        for d_name, d_prices in by_dong.items():
-            gu_dongs.setdefault(d_name, {})[ym_dash] = {
-                "p": int(round(sum(d_prices) / len(d_prices))),
-                "q": int(round(statistics.median(d_prices))),
-                "c": len(d_prices),
-            }
+        _upsert_dongs_for_type(store, "apt_sale", ym_dash, gu, items)
     else:
         m["p"][idx] = None
         m["q"][idx] = None
@@ -159,10 +207,11 @@ def upsert_extra_type(store: dict, type_key: str, ym_dash: str, gu: str, items: 
         "q": int(round(statistics.median(prices))),
         "c": len(prices),
     }
+    _upsert_dongs_for_type(store, type_key, ym_dash, gu, items)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="국토부 서울 25개구 6종 실거래가 수집기")
+    parser = argparse.ArgumentParser(description="국토부 서울 25개구 6종 구/동별 실거래가 수집기 (84㎡ 환산)")
     parser.add_argument("--mode", choices=["daily", "backfill"], default="daily")
     parser.add_argument("--start", default="202501", help="backfill 시작년월 (YYYYMM)")
     parser.add_argument("--end", default="", help="backfill 종료년월 (YYYYMM, 기본=당월)")
@@ -175,48 +224,65 @@ def main():
 
     kst_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
     end_ym = args.end or kst_now.strftime("%Y%m")
-    if args.mode == "daily":
-        prev = kst_now.replace(day=1) - datetime.timedelta(days=1)
-        start_ym = prev.strftime("%Y%m")
-    else:
-        start_ym = args.start
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     store = load_existing(out_path)
 
-    extra_jobs = [
-        ("apt_jeonse", ENDPOINTS["apt_rent"], True),
-        ("officetel", ENDPOINTS["offi_sale"], False),
-        ("officetel_jeonse", ENDPOINTS["offi_rent"], True),
-        ("villa", ENDPOINTS["villa_sale"], False),
-        ("villa_jeonse", ENDPOINTS["villa_rent"], True),
+    if args.mode == "daily":
+        # 누적 월이 14개월 미만이면 최근 14개월(2025-11~당월) 자동 구축 → 전월·전년·전고점·전세가율·동별 전부 활성화
+        if len(store.get("months", [])) < 14:
+            start_ym = shift_ym_yyyymm(end_ym, -13)
+            print(f"[INFO] 14개월 6종 구/동별 초기 구축 자동 실행: {start_ym} ~ {end_ym}")
+        else:
+            start_ym = shift_ym_yyyymm(end_ym, -1)
+    else:
+        start_ym = args.start
+
+    sale_jobs = [
+        ("officetel", ENDPOINTS["offi_sale"]),
+        ("villa", ENDPOINTS["villa_sale"]),
+    ]
+    rent_jobs = [
+        ("apt_jeonse", "apt_wolse", ENDPOINTS["apt_rent"]),
+        ("officetel_jeonse", "officetel_wolse", ENDPOINTS["offi_rent"]),
+        ("villa_jeonse", "villa_wolse", ENDPOINTS["villa_rent"]),
     ]
 
     for ym in iter_ym(start_ym, end_ym):
         ym_dash = f"{ym[:4]}-{ym[4:6]}"
         for gu, lawd_cd in SEOUL_LAWD_CD.items():
             try:
-                items = fetch_items(ENDPOINTS["apt_sale"], api_key, lawd_cd, ym, False)
+                items = fetch_sale_items(ENDPOINTS["apt_sale"], api_key, lawd_cd, ym)
                 upsert_apt_sale(store, ym_dash, gu, items)
                 print(f"[OK] {ym_dash} {gu} apt_sale: {len(items)}건")
             except Exception as e:
                 print(f"[WARN] {ym_dash} {gu} apt_sale: {e}")
-            time.sleep(0.08)
+            time.sleep(0.05)
 
-            for t_key, ep, j_only in extra_jobs:
+            for t_key, ep in sale_jobs:
                 try:
-                    ex_items = fetch_items(ep, api_key, lawd_cd, ym, j_only)
+                    ex_items = fetch_sale_items(ep, api_key, lawd_cd, ym)
                     upsert_extra_type(store, t_key, ym_dash, gu, ex_items)
                 except Exception as e:
                     print(f"[WARN] {ym_dash} {gu} {t_key}: {e}")
-                time.sleep(0.06)
+                time.sleep(0.04)
+
+            for j_key, w_key, ep in rent_jobs:
+                try:
+                    j_items, w_items = fetch_rent_items(ep, api_key, lawd_cd, ym)
+                    upsert_extra_type(store, j_key, ym_dash, gu, j_items)
+                    upsert_extra_type(store, w_key, ym_dash, gu, w_items)
+                except Exception as e:
+                    print(f"[WARN] {ym_dash} {gu} {j_key}/{w_key}: {e}")
+                time.sleep(0.04)
 
     store["normalized84"] = True
+    store["schemaVersion"] = 2
     store["generated"] = kst_now.strftime("%Y-%m-%d")
     store["updatedAtKst"] = kst_now.strftime("%Y-%m-%d %H:%M KST")
     out_path.write_text(json.dumps(store, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"저장 완료: {out_path} ({out_path.stat().st_size:,} bytes)")
+    print(f"저장 완료: {out_path} ({out_path.stat().st_size:,} bytes, {len(store['months'])}개월)")
 
 
 if __name__ == "__main__":
