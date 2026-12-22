@@ -2,18 +2,18 @@
 """
 국토교통부 실거래가 Open API 통합 수집기 (富차트 전용 · 6개 API 전체 × 구·동별 × 매매·전세·월세 × 84㎡ 환산)
 - 환경변수 MOLIT_API_KEY (공공데이터포털 공통 인증키 1개로 6개 API 전부 호출)
-- 아파트·오피스텔·연립다세대(빌라) 매매·전세·월세 전부 구별(byType) + 동별(dongsByType) 집계
-- 모든 거래에 전용면적 84㎡(국민평형) 환산 적용 (소형/대형 평형 섞임 왜곡 원천 차단)
-- 최초 실행(또는 구버전/동별 미포함 파일 교체) 시 자동으로 최근 14개월 수집
-  → 2026-11 / 2026-12 모두 전월대비 · 전년대비 · 전고점 대비 · 전세가율 · 동별 차트 즉시 작동
-- 이후 매일 실행 시에는 최근 2개월만 갱신 (300회/일)
+- ThreadPoolExecutor 병렬 호출로 수집 속도 5~6배 단축 (14개월 전체 약 1~2분)
+- 트래픽 초과(22)·미등록/미활용 API(30/32 등) 감지 시 해당 엔드포인트만 즉시 중단해 쿼터·시간 낭비 방지
+- 수집 성공 건수가 0건이면 기존 JSON 파일을 절대 덮어쓰지 않고 종료
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import json
 import os
 import statistics
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -36,6 +36,16 @@ ENDPOINTS = {
     "villa_sale": "https://apis.data.go.kr/1613000/RTMSDataSvcRHTrade/getRTMSDataSvcRHTrade",
     "villa_rent": "https://apis.data.go.kr/1613000/RTMSDataSvcRHRent/getRTMSDataSvcRHRent",
 }
+
+FATAL_API_CODES = {"20", "22", "30", "31", "32"}
+_disabled_endpoints: set[str] = set()
+_disabled_lock = threading.Lock()
+
+
+class MolitApiFatalError(RuntimeError):
+    def __init__(self, code: str, msg: str):
+        super().__init__(f"MOLIT API Error ({code}): {msg}")
+        self.code = code
 
 
 def iter_ym(start_ym: str, end_ym: str):
@@ -62,15 +72,27 @@ def _fetch_xml(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> ET.E
         f"{endpoint}?serviceKey={key_param}"
         f"&LAWD_CD={lawd_cd}&DEAL_YMD={deal_ymd}&pageNo=1&numOfRows=9999"
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/3.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        raw = resp.read()
-    root = ET.fromstring(raw)
-    code = (root.findtext(".//resultCode") or "").strip()
-    if code not in ("00", "000", ""):
-        msg = (root.findtext(".//resultMsg") or "Unknown API error").strip()
-        raise RuntimeError(f"MOLIT API Error ({code}): {msg}")
-    return root
+    req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/3.1"})
+    last_err = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                raw = resp.read()
+            root = ET.fromstring(raw)
+            code = (root.findtext(".//resultCode") or "").strip()
+            if code not in ("00", "000", ""):
+                msg = (root.findtext(".//resultMsg") or "Unknown API error").strip()
+                if code in FATAL_API_CODES:
+                    raise MolitApiFatalError(code, msg)
+                raise RuntimeError(f"MOLIT API Error ({code}): {msg}")
+            return root
+        except MolitApiFatalError:
+            raise
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(0.3)
+    raise last_err
 
 
 def _parse_area(area_str: str) -> float:
@@ -141,7 +163,7 @@ def load_existing(out_path: Path) -> dict:
         try:
             data = json.loads(out_path.read_text(encoding="utf-8"))
             if data.get("normalized84") is not True or data.get("schemaVersion", 0) < 2:
-                print("[INFO] 구버전 데이터 감지 → 6종 구/동별 84㎡ 환산 기준으로 깨끗이 재구축합니다.")
+                print("[INFO] 구버전 데이터 감지 → 6종 구/동별 84㎡ 환산 기준으로 재구축합니다.")
                 return fresh_store()
             data.setdefault("dongs", {})
             data.setdefault("byType", {})
@@ -210,8 +232,29 @@ def upsert_extra_type(store: dict, type_key: str, ym_dash: str, gu: str, items: 
     _upsert_dongs_for_type(store, type_key, ym_dash, gu, items)
 
 
+def _run_task(ep_name: str, api_key: str, lawd_cd: str, ym: str):
+    with _disabled_lock:
+        if ep_name in _disabled_endpoints:
+            return ep_name, "skipped", None
+    ep = ENDPOINTS[ep_name]
+    try:
+        if ep_name.endswith("_rent"):
+            data = fetch_rent_items(ep, api_key, lawd_cd, ym)
+        else:
+            data = fetch_sale_items(ep, api_key, lawd_cd, ym)
+        return ep_name, "ok", data
+    except MolitApiFatalError as e:
+        with _disabled_lock:
+            if ep_name not in _disabled_endpoints:
+                _disabled_endpoints.add(ep_name)
+                print(f"[FATAL-SKIP] {ep_name} 중단 (이후 요청 생략): {e}")
+        return ep_name, "fatal", str(e)
+    except Exception as e:
+        return ep_name, "warn", str(e)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="국토부 서울 25개구 6종 구/동별 실거래가 수집기 (84㎡ 환산)")
+    parser = argparse.ArgumentParser(description="국토부 서울 25개구 6종 구/동별 병렬 수집기 (84㎡ 환산)")
     parser.add_argument("--mode", choices=["daily", "backfill"], default="daily")
     parser.add_argument("--start", default="202501", help="backfill 시작년월 (YYYYMM)")
     parser.add_argument("--end", default="", help="backfill 종료년월 (YYYYMM, 기본=당월)")
@@ -230,59 +273,76 @@ def main():
     store = load_existing(out_path)
 
     if args.mode == "daily":
-        # 누적 월이 14개월 미만이면 최근 14개월(2025-11~당월) 자동 구축 → 전월·전년·전고점·전세가율·동별 전부 활성화
         if len(store.get("months", [])) < 14:
             start_ym = shift_ym_yyyymm(end_ym, -13)
-            print(f"[INFO] 14개월 6종 구/동별 초기 구축 자동 실행: {start_ym} ~ {end_ym}")
+            print(f"[INFO] 14개월 6종 구/동별 병렬 초기 구축: {start_ym} ~ {end_ym}")
         else:
             start_ym = shift_ym_yyyymm(end_ym, -1)
+            print(f"[INFO] 일일 증분 수집: {start_ym} ~ {end_ym}")
     else:
         start_ym = args.start
+        print(f"[INFO] 백필 수집: {start_ym} ~ {end_ym}")
 
-    sale_jobs = [
-        ("officetel", ENDPOINTS["offi_sale"]),
-        ("villa", ENDPOINTS["villa_sale"]),
-    ]
-    rent_jobs = [
-        ("apt_jeonse", "apt_wolse", ENDPOINTS["apt_rent"]),
-        ("officetel_jeonse", "officetel_wolse", ENDPOINTS["offi_rent"]),
-        ("villa_jeonse", "villa_wolse", ENDPOINTS["villa_rent"]),
-    ]
+    total_records = 0
+    ep_names = list(ENDPOINTS.keys())
 
-    for ym in iter_ym(start_ym, end_ym):
-        ym_dash = f"{ym[:4]}-{ym[4:6]}"
-        for gu, lawd_cd in SEOUL_LAWD_CD.items():
-            try:
-                items = fetch_sale_items(ENDPOINTS["apt_sale"], api_key, lawd_cd, ym)
-                upsert_apt_sale(store, ym_dash, gu, items)
-                print(f"[OK] {ym_dash} {gu} apt_sale: {len(items)}건")
-            except Exception as e:
-                print(f"[WARN] {ym_dash} {gu} apt_sale: {e}")
-            time.sleep(0.05)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for ym in iter_ym(start_ym, end_ym):
+            ym_dash = f"{ym[:4]}-{ym[4:6]}"
+            t0 = time.time()
+            ym_records = 0
+            futures = {}
+            for gu, lawd_cd in SEOUL_LAWD_CD.items():
+                for ep_name in ep_names:
+                    futures[pool.submit(_run_task, ep_name, api_key, lawd_cd, ym)] = (gu, ep_name)
 
-            for t_key, ep in sale_jobs:
-                try:
-                    ex_items = fetch_sale_items(ep, api_key, lawd_cd, ym)
-                    upsert_extra_type(store, t_key, ym_dash, gu, ex_items)
-                except Exception as e:
-                    print(f"[WARN] {ym_dash} {gu} {t_key}: {e}")
-                time.sleep(0.04)
+            for fut in as_completed(futures):
+                gu, ep_name = futures[fut]
+                _, status, data = fut.result()
+                if status != "ok" or data is None:
+                    if status == "warn":
+                        print(f"[WARN] {ym_dash} {gu} {ep_name}: {data}")
+                    continue
+                if ep_name == "apt_sale":
+                    upsert_apt_sale(store, ym_dash, gu, data)
+                    ym_records += len(data)
+                elif ep_name == "offi_sale":
+                    upsert_extra_type(store, "officetel", ym_dash, gu, data)
+                    ym_records += len(data)
+                elif ep_name == "villa_sale":
+                    upsert_extra_type(store, "villa", ym_dash, gu, data)
+                    ym_records += len(data)
+                elif ep_name == "apt_rent":
+                    j_items, w_items = data
+                    upsert_extra_type(store, "apt_jeonse", ym_dash, gu, j_items)
+                    upsert_extra_type(store, "apt_wolse", ym_dash, gu, w_items)
+                    ym_records += len(j_items) + len(w_items)
+                elif ep_name == "offi_rent":
+                    j_items, w_items = data
+                    upsert_extra_type(store, "officetel_jeonse", ym_dash, gu, j_items)
+                    upsert_extra_type(store, "officetel_wolse", ym_dash, gu, w_items)
+                    ym_records += len(j_items) + len(w_items)
+                elif ep_name == "villa_rent":
+                    j_items, w_items = data
+                    upsert_extra_type(store, "villa_jeonse", ym_dash, gu, j_items)
+                    upsert_extra_type(store, "villa_wolse", ym_dash, gu, w_items)
+                    ym_records += len(j_items) + len(w_items)
 
-            for j_key, w_key, ep in rent_jobs:
-                try:
-                    j_items, w_items = fetch_rent_items(ep, api_key, lawd_cd, ym)
-                    upsert_extra_type(store, j_key, ym_dash, gu, j_items)
-                    upsert_extra_type(store, w_key, ym_dash, gu, w_items)
-                except Exception as e:
-                    print(f"[WARN] {ym_dash} {gu} {j_key}/{w_key}: {e}")
-                time.sleep(0.04)
+            total_records += ym_records
+            print(f"[MONTH] {ym_dash} 완료: {ym_records:,}건 ({time.time() - t0:.1f}s)")
+            if len(_disabled_endpoints) == len(ep_names):
+                print("[ERROR] 모든 API 엔드포인트가 중단되어 수집을 조기 종료합니다.")
+                break
+
+    if total_records == 0:
+        raise SystemExit("[ERROR] 수집된 실거래 건수가 0건입니다. 기존 파일을 덮어쓰지 않고 종료합니다.")
 
     store["normalized84"] = True
     store["schemaVersion"] = 2
     store["generated"] = kst_now.strftime("%Y-%m-%d")
     store["updatedAtKst"] = kst_now.strftime("%Y-%m-%d %H:%M KST")
     out_path.write_text(json.dumps(store, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"저장 완료: {out_path} ({out_path.stat().st_size:,} bytes, {len(store['months'])}개월)")
+    print(f"저장 완료: {out_path} ({out_path.stat().st_size:,} bytes, {len(store['months'])}개월, 총 {total_records:,}건)")
 
 
 if __name__ == "__main__":

@@ -6203,11 +6203,21 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       if (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') return;
       try {
         const res = await fetch('./data/molit_seoul_live.json', { cache: 'no-store' });
-        if (!res.ok) return;
+        if (!res.ok) {
+          console.warn('[MOLIT] Live JSON load failed:', res.status);
+          showToast(`실시간 데이터 불러오기 실패 (HTTP ${res.status})`);
+          return;
+        }
         const payload = await res.json();
-        if (!payload?.months?.length || !payload?.monthly) return;
-        // 전용면적 84㎡ 환산 플래그가 없는 구버전 단순평균 파일은 왜곡 방지를 위해 반영하지 않음
-        if (payload.normalized84 !== true) return;
+        if (!payload?.months?.length || !payload?.monthly) {
+          showToast('실시간 데이터 파일이 비어 있습니다 (Actions 실행 확인 필요)');
+          return;
+        }
+        // 전용면적 84㎡ 환산 플래그 또는 v2 동별 스키마가 없는 구버전 파일은 왜곡 방지를 위해 반영하지 않음
+        if (payload.normalized84 !== true || (payload.schemaVersion || 0) < 2) {
+          showToast(`구버전 데이터(${payload.updatedAtKst || '미갱신'}) — Actions 재실행 필요`);
+          return;
+        }
         if (typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly) {
           const baseMonths = MOLIT_SEOUL_MONTHLY.months;
           const idxMap = new Map(baseMonths.map((ym, i) => [ym, i]));
@@ -6250,7 +6260,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           refreshAllViews();
           showToast(`국토부 API 연동 완료 (${window.MOLIT_LIVE_UPDATED_AT})`);
         }
-      } catch (_) {}
+      } catch (err) {
+        console.warn('[MOLIT] fetch error:', err);
+      }
     }
 
     window.addEventListener('DOMContentLoaded', () => {
