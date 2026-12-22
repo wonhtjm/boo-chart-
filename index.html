@@ -2241,18 +2241,93 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       });
     }
 
+    function getActiveLiveByTypeKey() {
+      const pf = state.propertyFilter;
+      const dt = state.dealType;
+      if (dt === 'wolse') return null;
+      if (pf === 'officetel') return dt === 'jeonse' ? 'officetel_jeonse' : 'officetel';
+      if (pf === 'villa') return dt === 'jeonse' ? 'villa_jeonse' : 'villa';
+      if (dt === 'jeonse') return 'apt_jeonse';
+      return null; // apt/all + sale uses MOLIT_SEOUL_MONTHLY
+    }
+
     function computeDistrictStats() {
-      // 100% Pure Official MOLIT 25-district monthly apartment sale data (2016-01 ~ 2026-10 finalized).
-      // Any uncollected month, pre-2016 period, non-apt filter, or jeonseRatio returns null ('자료없음') — ZERO estimation!
+      // 100% Pure Official MOLIT 25-district monthly data (apt/officetel/villa sale & jeonse + real jeonseRatio).
+      // Any uncollected month or type returns null ('자료없음') — ZERO estimation!
       const molit = (typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly) ? MOLIT_SEOUL_MONTHLY : null;
+      const byType = (typeof window !== 'undefined' && window.MOLIT_SEOUL_BYTYPE_LIVE) ? window.MOLIT_SEOUL_BYTYPE_LIVE : null;
       const out = {};
-      if (!molit || state.heatmapMetric === 'jeonseRatio' || (state.propertyFilter !== 'all' && state.propertyFilter !== 'apt')) {
+      const asOfYm = TIMELAPSE_MONTHS[state.timelapseIdx] || '2026-10';
+
+      // 1) Real Jeonse Ratio (전세가율 = 전세 평균 / 매매 평균 * 100)
+      if (state.heatmapMetric === 'jeonseRatio') {
+        const pf = state.propertyFilter;
+        const jKey = pf === 'officetel' ? 'officetel_jeonse' : pf === 'villa' ? 'villa_jeonse' : 'apt_jeonse';
+        const sKey = pf === 'officetel' ? 'officetel' : pf === 'villa' ? 'villa' : null;
+        const mIdx = molit ? molit.months.indexOf(asOfYm) : -1;
+        Object.keys(SEOUL_LAWD_CD).forEach((gu) => {
+          const jRec = byType?.[jKey]?.[gu]?.[asOfYm];
+          const jP = (jRec && jRec.p > 0 && jRec.c > 0) ? jRec.p : null;
+          let sP = null;
+          if (sKey) {
+            const sRec = byType?.[sKey]?.[gu]?.[asOfYm];
+            sP = (sRec && sRec.p > 0 && sRec.c > 0) ? sRec.p : null;
+          } else if (molit && mIdx >= 0) {
+            const d = molit.monthly[gu];
+            if (d && d.p[mIdx] > 0 && (d.c?.[mIdx] || 0) > 0) sP = d.p[mIdx];
+          }
+          if (jP && sP) {
+            out[gu] = { avgVal: Number(((jP / sP) * 100).toFixed(1)), count: jRec.c || 1, noData: false };
+          } else {
+            out[gu] = { avgVal: null, count: 0, noData: true };
+          }
+        });
+        return out;
+      }
+
+      // 2) Live byType APIs (오피스텔, 빌라, 전세)
+      const liveTypeKey = getActiveLiveByTypeKey();
+      if (liveTypeKey || state.dealType === 'wolse') {
+        const typeGuMap = (liveTypeKey && byType) ? byType[liveTypeKey] : null;
+        const toDisp = (raw, ym) => state.currency === 'USD' ? raw / Math.max(1, getMonthlyUsdKrw(ym)) : raw;
+        Object.keys(SEOUL_LAWD_CD).forEach((gu) => {
+          const guSeries = typeGuMap?.[gu];
+          if (!guSeries) { out[gu] = { avgVal: null, count: 0, noData: true }; return; }
+          const curRec = guSeries[asOfYm];
+          if (!curRec || !(curRec.p > 0) || !(curRec.c > 0)) {
+            out[gu] = { avgVal: null, count: 0, noData: true };
+            return;
+          }
+          const curV = toDisp(curRec.p, asOfYm);
+          if (state.heatmapMetric === 'change') {
+            const win = getActiveChangeWindow(asOfYm);
+            const baseRec = guSeries[win.startYm];
+            if (!baseRec || !(baseRec.p > 0) || !(baseRec.c > 0)) {
+              out[gu] = { avgVal: null, count: 0, noData: true };
+            } else {
+              const baseV = toDisp(baseRec.p, win.startYm);
+              out[gu] = { avgVal: ((curV - baseV) / baseV) * 100, count: curRec.c, noData: false };
+            }
+          } else {
+            const validYms = Object.keys(guSeries).filter((ym) => ym <= asOfYm && guSeries[ym]?.p > 0 && guSeries[ym]?.c > 0);
+            if (validYms.length < 1) {
+              out[gu] = { avgVal: null, count: 0, noData: true };
+            } else {
+              let peakV = 0;
+              validYms.forEach((ym) => { const v = toDisp(guSeries[ym].p, ym); if (v > peakV) peakV = v; });
+              out[gu] = { avgVal: peakV > 0 ? ((curV - peakV) / peakV) * 100 : 0, count: curRec.c, noData: false };
+            }
+          }
+        });
+        return out;
+      }
+
+      if (!molit) {
         Object.keys(SEOUL_LAWD_CD).forEach((gu) => { out[gu] = { avgVal: null, count: 0, noData: true }; });
         return out;
       }
 
       const months = molit.months;
-      const asOfYm = TIMELAPSE_MONTHS[state.timelapseIdx] || '2026-10';
       const asOfIdx = months.indexOf(asOfYm);
       const getValAtIdx = (d, idx) => {
         if (idx < 0 || idx >= months.length) return null;
@@ -3345,7 +3420,35 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         candles = allCandles.slice(-60);
       }
       mini5yState.candles = candles;
-      if (!candles.length) return;
+      if (!candles.length) {
+        const dealLblEmpty = DEAL_META[state.dealType].label;
+        const propLblEmpty = state.propertyFilter === 'officetel' ? '오피스텔' : state.propertyFilter === 'villa' ? '빌라' : '아파트';
+        document.getElementById('mini5yTitle').textContent = `${dong ? `${gu} ${dong}` : gu} · ${propLblEmpty} ${dealLblEmpty}`;
+        document.getElementById('mini5yPrice').textContent = '자료없음';
+        const chgEmpty = document.getElementById('mini5yChange');
+        chgEmpty.textContent = '수집 대기';
+        chgEmpty.className = 'text-[10.5px] font-bold text-slate-400';
+        document.getElementById('mini5yHiLo').textContent = 'Actions backfill 실행 시 자동 표시';
+        const ctxE = canvas.getContext('2d');
+        if (ctxE) {
+          const pr = canvas.parentElement ? canvas.parentElement.getBoundingClientRect() : canvas.getBoundingClientRect();
+          const dpr = Math.min(2, window.devicePixelRatio || 1);
+          const cw = Math.max(200, Math.round(pr.width || 320)), ch = Math.max(110, Math.round(pr.height || 156));
+          canvas.width = cw * dpr; canvas.height = ch * dpr;
+          canvas.style.width = `${cw}px`; canvas.style.height = `${ch}px`;
+          ctxE.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctxE.clearRect(0, 0, cw, ch);
+          ctxE.fillStyle = '#94a3b8';
+          ctxE.font = '700 12px Inter, "Noto Sans KR", sans-serif';
+          ctxE.textAlign = 'center';
+          ctxE.textBaseline = 'middle';
+          ctxE.fillText('해당 조건의 국토부 실거래 자료없음', cw / 2, ch / 2 - 8);
+          ctxE.fillStyle = '#64748b';
+          ctxE.font = '600 10.5px Inter, "Noto Sans KR", sans-serif';
+          ctxE.fillText('GitHub Actions에서 backfill 수집 후 자동 반영됩니다', cw / 2, ch / 2 + 12);
+        }
+        return;
+      }
 
       const first = candles[0];
       const last = candles[candles.length - 1];
@@ -4791,7 +4894,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     }
 
     function buildRegionalIndexProperty(scope, gu, dong = null) {
-      const cacheKey = `${scope}:${gu}:${dong || ''}`;
+      const liveTypeKey = getActiveLiveByTypeKey();
+      const cacheKey = `${scope}:${gu}:${dong || ''}:${liveTypeKey || 'apt_sale'}`;
       if (regionalIndexCache.has(cacheKey)) return regionalIndexCache.get(cacheKey);
 
       const guProps = state.properties.filter((p) => p.district === gu);
@@ -4801,12 +4905,45 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         : [];
       const sourceProps = dongMatched.length ? dongMatched : basePool;
 
-      // Strictly use official unmodified MOLIT district monthly data (2016-01 ~ 2026-10).
-      // ZERO synthetic dongScale, ZERO dongJitter, ZERO artificial candle spread!
+      // Strictly use official unmodified MOLIT data:
+      // 1) If scope === 'dong' (apt sale): use that SPECIFIC dong's own live MOLIT monthly series!
+      // 2) If officetel / villa / jeonse: use MOLIT_SEOUL_BYTYPE_LIVE[liveTypeKey][gu]!
+      // 3) Otherwise: use MOLIT_SEOUL_MONTHLY[gu] (25-gu apartment sale).
       const syntheticTrades = [];
-      const molit = (typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
+      const pushSeriesMap = (seriesMap) => {
+        const yms = Object.keys(seriesMap || {}).sort();
+        let lastValidP = null;
+        for (const ym of yms) {
+          const rec = seriesMap[ym];
+          const curRaw = rec?.p;
+          const cntRaw = rec?.c || 0;
+          if (!curRaw || curRaw <= 0 || cntRaw <= 0) continue;
+          const openP = lastValidP !== null ? lastValidP : curRaw;
+          const closeP = curRaw;
+          const medP = (rec.q && rec.q > 0) ? rec.q : curRaw;
+          const hiP = Math.max(openP, closeP, medP);
+          const loP = Math.min(openP, closeP, medP);
+          lastValidP = closeP;
+          syntheticTrades.push(
+            { date: `${ym}-04`, area: 84.0, floor: 8, price: openP, vol: cntRaw },
+            { date: `${ym}-12`, area: 84.0, floor: 15, price: hiP, vol: cntRaw },
+            { date: `${ym}-19`, area: 84.0, floor: 5, price: loP, vol: cntRaw },
+            { date: `${ym}-26`, area: 84.0, floor: 12, price: closeP, vol: cntRaw }
+          );
+        }
+      };
 
-      if (molit) {
+      const molit = (typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
+      const byType = (typeof window !== 'undefined' && window.MOLIT_SEOUL_BYTYPE_LIVE) ? window.MOLIT_SEOUL_BYTYPE_LIVE : null;
+
+      if (liveTypeKey) {
+        pushSeriesMap(byType?.[liveTypeKey]?.[gu]);
+      } else if (scope === 'dong' && dong) {
+        const dongSeries = findLiveDongSeries(gu, dong);
+        if (dongSeries) {
+          pushSeriesMap(dongSeries);
+        }
+      } else if (molit) {
         const months = molit.months;
         const mData = molit.monthly[gu];
         const pArr = mData.p || [];
