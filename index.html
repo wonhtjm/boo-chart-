@@ -1292,8 +1292,6 @@
       </div>
     </div>
   </section>
-    </div>
-  </div>
 
   <!-- Toast -->
   <div id="toastEl" class="fixed bottom-24 right-5 z-50 px-4 py-2.5 rounded-xl bg-slate-900/95 border border-indigo-500/50 text-xs font-semibold text-white shadow-2xl"></div>
@@ -2387,8 +2385,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       guCanvasRenderer = L.svg({ pane: 'guPane', padding: 0.35 });
       zoomDongCanvasRenderer = L.canvas({ pane: 'zoomDongPane', padding: 0.35 });
       dongCanvasRenderer = L.svg({ pane: 'dongPane', padding: 0.5 });
-      hanRiverCanvasRenderer = L.canvas({ pane: 'hanRiverPane', padding: 0.25 });
-      guHighlightCanvasRenderer = L.canvas({ pane: 'guHighlightPane', padding: 0.25 });
+      hanRiverCanvasRenderer = L.svg({ pane: 'hanRiverPane', padding: 0.35 });
+      guHighlightCanvasRenderer = L.svg({ pane: 'guHighlightPane', padding: 0.35 });
 
       // Sync GPU cross-fade smoothly with Leaflet's 60fps CSS3 zoom animation (zero black flash)
       map.on('zoomanim', (ev) => updateZoomCrossfade(false, ev.zoom));
