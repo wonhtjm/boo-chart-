@@ -460,31 +460,6 @@
       pointer-events: auto;
       border-top-color: rgba(30, 41, 59, 0.9);
     }
-    #settingsModal {
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity 0.24s ease;
-    }
-    #settingsModal.open {
-      opacity: 1;
-      pointer-events: auto;
-    }
-    #settingsModalCard {
-      display: grid;
-      grid-template-rows: 0fr;
-      opacity: 0;
-      transform: translateY(-6px);
-      transition: grid-template-rows 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-    }
-    #settingsModal.open #settingsModalCard {
-      grid-template-rows: 1fr;
-      opacity: 1;
-      transform: translateY(0);
-    }
-    #settingsModalCard > .ui-fold-inner {
-      overflow: hidden;
-      min-height: 0;
-    }
     #toastEl {
       opacity: 0;
       pointer-events: none;
@@ -1093,9 +1068,6 @@
     <button id="btnCapturePng" class="hidden sm:flex glass-panel px-3 py-2 rounded-xl text-xs font-bold text-indigo-200 hover:text-white hover:border-indigo-400/70 transition items-center gap-1.5" title="현재 히트맵을 워터마크 포함 PNG 이미지로 저장">
       <span>📸 히트맵 저장</span>
     </button>
-    <button id="btnOpenSettings" class="hidden sm:inline-flex glass-panel px-3 py-2 rounded-xl text-xs font-semibold text-slate-200 hover:text-white hover:border-indigo-400/60 transition">
-      ⚙ 국토부 API · 지적도
-    </button>
   </div>
 
   <!-- Left Collapsible "오늘의 자동 요약 보드" Drawer (Default COLLAPSED) -->
@@ -1320,38 +1292,6 @@
       </div>
     </div>
   </section>
-
-  <!-- Settings Modal -->
-  <div id="settingsModal" class="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
-    <div id="settingsModalCard" class="w-full max-w-lg">
-      <div class="ui-fold-inner">
-    <div class="glass-panel rounded-2xl w-full overflow-hidden">
-      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
-        <h3 class="text-sm font-extrabold text-white">실제 지적도(VWorld) · 국토부 전수 API · CSV 연결</h3>
-        <button id="btnCloseSettings" class="text-slate-400 hover:text-white text-sm px-2 py-1">✕</button>
-      </div>
-      <div class="p-5 space-y-4 text-xs text-slate-300">
-        <div>
-          <label class="block font-bold text-slate-200 mb-1">국토부 VWorld 연속지적도 API 키 (선택)</label>
-          <input id="inputVworldKey" type="text" placeholder="VWorld 무료 인증키 입력 (vworld.kr)" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 focus:outline-none focus:border-indigo-400" />
-        </div>
-        <div>
-          <label class="block font-bold text-slate-200 mb-1">서울 25구 국토부 실거래가 프록시 URL (선택)</label>
-          <div class="flex gap-2">
-            <input id="inputWorkerUrl" type="url" placeholder="https://your-worker.workers.dev/api/trades" class="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-slate-100 focus:outline-none focus:border-indigo-400" />
-            <button id="btnFetchDistrictMolit" type="button" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold shrink-0 transition">선택 구 로드</button>
-          </div>
-        </div>
-        <div>
-          <label class="block font-bold text-slate-200 mb-1">국토부 실거래가 CSV / JSON 업로드</label>
-          <input id="inputCsvFile" type="file" accept=".csv,.json" class="w-full text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600 file:text-white file:font-semibold hover:file:bg-indigo-500 cursor-pointer" />
-        </div>
-        <div class="flex justify-end pt-2 border-t border-slate-800">
-          <button id="btnSaveSettings" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold transition">저장 및 적용</button>
-        </div>
-      </div>
-    </div>
-      </div>
     </div>
   </div>
 
@@ -2276,7 +2216,12 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
     function metricValTextColor(val) {
       if (val === null || val === undefined || !Number.isFinite(val)) return '#94a3b8';
-      return metricValTextColor(val);
+      if (state.heatmapMetric === 'jeonseRatio') {
+        return val >= 68 ? '#fda4af' : val >= 56 ? '#fcd34d' : '#93c5fd';
+      }
+      if (val > 0.05) return '#fda4af';
+      if (val < -0.05) return '#93c5fd';
+      return '#e2e8f0';
     }
 
     function getFilteredProperties(ignoreGu = false) {
@@ -2410,15 +2355,15 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         maxZoom: 19,
         attribution: 'Esri · KOSTAT · OSM',
         updateWhenZooming: false,
-        updateWhenIdle: false,
-        keepBuffer: 8,
+        updateWhenIdle: true,
+        keepBuffer: 3,
       }).addTo(map);
       L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}', {
         maxZoom: 19,
         opacity: 0.72,
         updateWhenZooming: false,
-        updateWhenIdle: false,
-        keepBuffer: 8,
+        updateWhenIdle: true,
+        keepBuffer: 3,
       }).addTo(map);
 
       // Dedicated GPU-composited panes with isolated Canvas renderers for 60fps zoom cross-fade
@@ -2442,8 +2387,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       guCanvasRenderer = L.svg({ pane: 'guPane', padding: 0.35 });
       zoomDongCanvasRenderer = L.canvas({ pane: 'zoomDongPane', padding: 0.35 });
       dongCanvasRenderer = L.svg({ pane: 'dongPane', padding: 0.5 });
-      hanRiverCanvasRenderer = L.svg({ pane: 'hanRiverPane', padding: 0.5 });
-      guHighlightCanvasRenderer = L.svg({ pane: 'guHighlightPane', padding: 0.5 });
+      hanRiverCanvasRenderer = L.canvas({ pane: 'hanRiverPane', padding: 0.25 });
+      guHighlightCanvasRenderer = L.canvas({ pane: 'guHighlightPane', padding: 0.25 });
 
       // Sync GPU cross-fade smoothly with Leaflet's 60fps CSS3 zoom animation (zero black flash)
       map.on('zoomanim', (ev) => updateZoomCrossfade(false, ev.zoom));
@@ -2566,6 +2511,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         if (zdlPane) {
           const dongLabelOpacity = Math.max(0, Math.min(1, (alpha - 0.15) / 0.85));
           zdlPane.style.opacity = dongLabelOpacity.toFixed(3);
+          if (alpha > 0.05 && persistentZoomDongLabelLayer && persistentZoomDongLabelLayer._wasEmpty && persistentZoomDongLabelLayer._redraw) {
+            persistentZoomDongLabelLayer._redraw();
+          }
         }
       }
     }
@@ -2652,7 +2600,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const DongCanvasLabels = L.Layer.extend({
         onAdd(m) {
           this._map = m;
-          this._pad = 0.28;
+          this._pad = 0.15;
+          this._wasEmpty = true;
           const pane = m.getPane('zoomDongLabelPane');
           this._canvas = L.DomUtil.create('canvas', 'leaflet-zoom-animated');
           this._canvas.style.pointerEvents = 'none';
@@ -2705,10 +2654,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           );
           L.DomUtil.setPosition(this._canvas, topLeft);
           const dpr = Math.min(2, window.devicePixelRatio || 1);
-          this._canvas.width = Math.max(1, Math.round(totalW * dpr));
-          this._canvas.height = Math.max(1, Math.round(totalH * dpr));
-          this._canvas.style.width = `${totalW}px`;
-          this._canvas.style.height = `${totalH}px`;
+          const nextW = Math.max(1, Math.round(totalW * dpr));
+          const nextH = Math.max(1, Math.round(totalH * dpr));
+          if (this._canvas.width !== nextW || this._canvas.height !== nextH) {
+            this._canvas.width = nextW;
+            this._canvas.height = nextH;
+            this._canvas.style.width = `${totalW}px`;
+            this._canvas.style.height = `${totalH}px`;
+          }
           this._redraw();
         },
         _redraw() {
@@ -2722,9 +2675,10 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           const ctx = this._canvas.getContext('2d');
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, totalW, totalH);
-          if (state.selectedGu) return;
+          if (state.selectedGu) { this._wasEmpty = true; return; }
           const z = m.getZoom();
-          if (!state.showAllDongs && z < DONG_FADE_START) return;
+          if (!state.showAllDongs && z < DONG_FADE_START) { this._wasEmpty = true; return; }
+          this._wasEmpty = false;
 
           const bounds = this._drawnLatLngBounds ? this._drawnLatLngBounds.pad(0.05) : m.getBounds().pad(0.3);
           ctx.textAlign = 'center';
@@ -2738,7 +2692,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             const pt = { x: cPt.x + padX, y: cPt.y + padY };
             if (pt.x < -40 || pt.x > totalW + 40 || pt.y < -24 || pt.y > totalH + 24) continue;
 
-            const val = zoomDongValCache.get(it.key) ?? -1.5;
+            const val = zoomDongValCache.has(it.key) ? zoomDongValCache.get(it.key) : null;
             const valStr = formatMetricShort(val);
             const valCol = metricValTextColor(val);
 
@@ -2759,7 +2713,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             }
 
             ctx.font = '800 9.5px Inter, "Noto Sans KR", sans-serif';
-            const nameW = ctx.measureText(it.dName).width;
+            if (it._nameW === undefined) it._nameW = ctx.measureText(it.dName).width;
+            const nameW = it._nameW;
             ctx.font = '800 8.8px Inter, sans-serif';
             const valW = ctx.measureText(valStr).width;
             const bw = Math.ceil(Math.max(nameW, valW) + 12);
@@ -5367,11 +5322,6 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
       document.addEventListener('keydown', (e) => {
         if (e.key !== 'Escape') return;
-        const modal = document.getElementById('settingsModal');
-        if (modal && modal.classList.contains('open')) {
-          modal.classList.remove('open');
-          return;
-        }
         if (state.regionChartExpanded) {
           setRegionChartExpanded(false);
           return;
@@ -5772,34 +5722,6 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         state.colorScheme = state.colorScheme === 'kr' ? 'global' : 'kr';
         e.currentTarget.textContent = state.colorScheme === 'kr' ? '한국형' : '글로벌';
         if (state.selectedId) renderDetailDrawer();
-      });
-
-      // Settings Modal
-      document.getElementById('btnOpenSettings').addEventListener('click', () => {
-        document.getElementById('inputVworldKey').value = state.vworldKey;
-        document.getElementById('inputWorkerUrl').value = state.workerUrl;
-        document.getElementById('settingsModal').classList.add('open');
-      });
-      document.getElementById('btnCloseSettings').addEventListener('click', () => document.getElementById('settingsModal').classList.remove('open'));
-      document.getElementById('settingsModal').addEventListener('click', (e) => {
-        if (e.target.id === 'settingsModal') e.currentTarget.classList.remove('open');
-      });
-      document.getElementById('btnSaveSettings').addEventListener('click', () => {
-        state.vworldKey = document.getElementById('inputVworldKey').value.trim();
-        state.workerUrl = document.getElementById('inputWorkerUrl').value.trim();
-        try { localStorage.setItem('hg_vworld_key', state.vworldKey); localStorage.setItem('hg_worker_url', state.workerUrl); } catch (_) {}
-        polygonCache.clear();
-        applyVworldWmsOverlay();
-        document.getElementById('settingsModal').classList.remove('open');
-        showToast('설정이 저장되었습니다.');
-      });
-      document.getElementById('btnFetchDistrictMolit').addEventListener('click', () => showToast('프록시 URL을 저장하면 선택 구의 국토부 실거래를 불러옵니다.'));
-      document.getElementById('inputCsvFile').addEventListener('change', (ev) => {
-        const file = ev.target.files?.[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = () => showToast(`"${file.name}" 업로드 완료`);
-        reader.readAsText(file, 'utf-8');
       });
 
       // Apple-style sliding segmented controls with smooth live color morphing
