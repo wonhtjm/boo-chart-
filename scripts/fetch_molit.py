@@ -34,7 +34,7 @@ ENDPOINTS = {
     "apt_rent": "https://apis.data.go.kr/1613000/RTMSDataSvcAptRent/getRTMSDataSvcAptRent",
     "offi_sale": "https://apis.data.go.kr/1613000/RTMSDataSvcOffiTrade/getRTMSDataSvcOffiTrade",
     "offi_rent": "https://apis.data.go.kr/1613000/RTMSDataSvcOffiRent/getRTMSDataSvcOffiRent",
-    "villa_sale": "https://apis.data.go.kr/1613000/RTMSDataSvcRHTrade/getRTMSDataSvcRHTrade",
+    "villa_sale": "https://apis.data.go.kr/1613000/RTMSDataSvcRHTrade2/getRTMSDataSvcRHTrade2",
     "villa_rent": "https://apis.data.go.kr/1613000/RTMSDataSvcRHRent/getRTMSDataSvcRHRent",
 }
 
@@ -277,10 +277,15 @@ def main():
     out_path.parent.mkdir(parents=True, exist_ok=True)
     store = load_existing(out_path)
 
+    villa_backfill_only_before = None
     if args.mode == "daily":
         if len(store.get("months", [])) < 14:
             start_ym = shift_ym_yyyymm(end_ym, -13)
             print(f"[INFO] 14개월 6종 구/동별 병렬 초기 구축: {start_ym} ~ {end_ym}")
+        elif not store.get("byType", {}).get("villa"):
+            start_ym = shift_ym_yyyymm(end_ym, -13)
+            villa_backfill_only_before = shift_ym_yyyymm(end_ym, -1)
+            print(f"[INFO] 빌라 매매(RTMSDataSvcRHTrade2) 14개월 보충 + 최근 2개월 전체 갱신: {start_ym} ~ {end_ym}")
         else:
             start_ym = shift_ym_yyyymm(end_ym, -1)
             print(f"[INFO] 일일 증분 수집: {start_ym} ~ {end_ym}")
@@ -296,9 +301,10 @@ def main():
             ym_dash = f"{ym[:4]}-{ym[4:6]}"
             t0 = time.time()
             ym_records = 0
+            active_eps = ["villa_sale"] if (villa_backfill_only_before and ym < villa_backfill_only_before) else ep_names
             futures = {}
             for gu, lawd_cd in SEOUL_LAWD_CD.items():
-                for ep_name in ep_names:
+                for ep_name in active_eps:
                     futures[pool.submit(_run_task, ep_name, api_key, lawd_cd, ym)] = (gu, ep_name)
 
             for fut in as_completed(futures):
