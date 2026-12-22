@@ -1728,6 +1728,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
     function transformTradeForDeal(c, trade, dealType) {
       if (dealType === 'sale') return { ...trade, dealPrice: trade.price, deposit: 0, rent: 0 };
+      if (c && c.isLiveSeries) {
+        return {
+          ...trade,
+          dealPrice: trade.price,
+          deposit: dealType === 'jeonse' ? trade.price : 0,
+          rent: dealType === 'wolse' ? trade.price : 0,
+        };
+      }
       const yr = parseInt(trade.date.slice(0, 4), 10) || 2026;
       const baseRatio = getJeonseRatioForProperty(c);
       const ratio = Math.max(0.38, Math.min(0.84, baseRatio + Math.sin((yr - 2015) * 0.55) * 0.045));
@@ -1769,13 +1777,13 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         const key = getBucketKey(t.date, timeframe);
         const val = convertPriceVal(t.dealPrice, t.area, unit, dealType, currency, t.date);
         if (!buckets.has(key)) {
-          buckets.set(key, { time: key, open: val, high: val, low: val, close: val, volume: 1 });
+          buckets.set(key, { time: key, open: val, high: val, low: val, close: val, volume: (rawT.vol && rawT.vol > 0) ? rawT.vol : 1 });
         } else {
           const b = buckets.get(key);
           if (val > b.high) b.high = val;
           if (val < b.low) b.low = val;
           b.close = val;
-          b.volume += 1;
+          b.volume = (rawT.vol && rawT.vol > 0) ? rawT.vol : (b.volume + 1);
         }
       }
       return Array.from(buckets.values()).sort((a, b) => a.time.localeCompare(b.time));
@@ -2211,7 +2219,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       if (state.heatmapMetric === 'jeonseRatio') return sampleGradient(GRAD_JEONSE, val);
       if (state.heatmapMetric === 'peak') return sampleGradient(GRAD_PEAK, val);
       const win = getActiveChangeWindow();
-      const normFactor = win.months <= 2 ? 2.2 : win.months <= 14 ? 0.85 : Math.max(0.18, 10 / Math.min(55, win.months * 0.95));
+      const normFactor = win.months <= 2 ? 1.1 : win.months <= 14 ? 0.80 : Math.max(0.18, 10 / Math.min(55, win.months * 0.95));
       return sampleGradient(GRAD_CHANGE, val * normFactor);
     }
 
@@ -3512,8 +3520,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const cutoffDate = `${asOfYm}-31`;
       const trades = (idxProp.trades || []).filter((t) => t.date <= cutoffDate);
       const allCandles = aggregateOHLC(idxProp, trades.length ? trades : idxProp.trades, 'M', 'total', state.dealType, state.currency);
-      // Attach real MOLIT monthly transaction volume for the 60 monthly bars
-      const molit = (typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
+      // Attach MOLIT_SEOUL_MONTHLY[gu].c ONLY for gu-level all+sale (other types/dongs already carry their own real volume!)
+      const molit = (!idxProp.isLiveSeries && scope === 'gu' && typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
       if (molit) {
         const volMap = new Map();
         molit.months.forEach((ym, idx) => volMap.set(ym, molit.monthly[gu].c[idx] || 0));
@@ -3594,9 +3602,12 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       chgEl.textContent = `${isRegimeChart ? '기간' : '5년'} ${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(1)}%`;
       chgEl.className = `text-[10.5px] font-extrabold tabular-nums ${chgPct >= 0 ? 'text-rose-400' : 'text-blue-400'}`;
       const curRef = last.close || 0;
-      const miniHiPct = hi > 0 ? ((curRef - hi) / hi) * 100 : 0;
+      const fullHi = (allCandles && allCandles.length) ? Math.max(...allCandles.map((c) => c.close)) : hi;
+      const refHi = (state.heatmapMetric === 'peak' && !isRegimeChart && fullHi > hi) ? fullHi : hi;
+      const hiLabel = (refHi === fullHi && fullHi > hi && state.heatmapMetric === 'peak' && !isRegimeChart) ? '전고' : '고';
+      const miniHiPct = refHi > 0 ? ((curRef - refHi) / refHi) * 100 : 0;
       const miniLoPct = lo > 0 ? ((curRef - lo) / lo) * 100 : 0;
-      document.getElementById('mini5yHiLo').textContent = `고 ${formatUnitVal(hi, 'total', state.dealType, state.currency)}(${miniHiPct >= 0 ? '+' : ''}${miniHiPct.toFixed(1)}%) · 저 ${formatUnitVal(lo, 'total', state.dealType, state.currency)}(${miniLoPct >= 0 ? '+' : ''}${miniLoPct.toFixed(1)}%)`;
+      document.getElementById('mini5yHiLo').textContent = `${hiLabel} ${formatUnitVal(refHi, 'total', state.dealType, state.currency)}(${miniHiPct >= 0 ? '+' : ''}${miniHiPct.toFixed(1)}%) · 저 ${formatUnitVal(lo, 'total', state.dealType, state.currency)}(${miniLoPct >= 0 ? '+' : ''}${miniLoPct.toFixed(1)}%)`;
 
       drawMini5yCanvas(canvas, candles, -1);
     }
@@ -5152,6 +5163,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const idxProp = {
         id: scope === 'gu' ? `idx_gu_${gu}` : `idx_dong_${gu}_${dong}`,
         isRegionalIndex: true,
+        isLiveSeries: Boolean(liveTypeKey || (scope === 'dong' && dong)),
         indexScope: scope,
         propertyType: 'apt',
         region: 'seoul',
