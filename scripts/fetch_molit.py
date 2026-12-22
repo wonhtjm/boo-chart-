@@ -79,11 +79,18 @@ def fetch_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str, rent_o
             if mrent.isdigit() and int(mrent) > 0:
                 continue  # 월세 제외, 순수 전세만 집계
         amt_str = (item.findtext("dealAmount") or item.findtext("deposit") or "").replace(",", "").strip()
+        area_str = (item.findtext("excluUseAr") or "").replace(",", "").strip()
         dong = (item.findtext("umdNm") or "").strip()
         if amt_str.isdigit():
             val = int(amt_str)
-            if val > 0:
-                items.append({"price": val, "dong": dong})
+            try:
+                area = float(area_str) if area_str else 84.0
+            except ValueError:
+                area = 84.0
+            # 전용면적 84㎡(국평) 기준 환산 — 소형/대형 평형 섞임에 따른 -69% 왜곡 원천 차단
+            if val > 0 and area >= 12.0:
+                norm84 = int(round(val * (84.0 / area)))
+                items.append({"price": norm84, "dong": dong})
     return items
 
 
@@ -205,6 +212,7 @@ def main():
                     print(f"[WARN] {ym_dash} {gu} {t_key}: {e}")
                 time.sleep(0.06)
 
+    store["normalized84"] = True
     store["generated"] = kst_now.strftime("%Y-%m-%d")
     store["updatedAtKst"] = kst_now.strftime("%Y-%m-%d %H:%M KST")
     out_path.write_text(json.dumps(store, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")

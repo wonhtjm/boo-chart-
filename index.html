@@ -6089,6 +6089,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         if (!res.ok) return;
         const payload = await res.json();
         if (!payload?.months?.length || !payload?.monthly) return;
+        // 전용면적 84㎡ 환산 플래그가 없는 구버전 단순평균 파일은 왜곡 방지를 위해 반영하지 않음
+        if (payload.normalized84 !== true) return;
         if (typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly) {
           const baseMonths = MOLIT_SEOUL_MONTHLY.months;
           const idxMap = new Map(baseMonths.map((ym, i) => [ym, i]));
