@@ -785,7 +785,12 @@ def main():
                     ym_records += len(j_items) + len(w_items)
 
             total_records += ym_records
-            completed_yms.append(ym)
+            if ym_records > 0:
+                completed_yms.append(ym)
+            else:
+                print(f"[CIRCUIT-BREAK] {ym_dash} 전 구간 0건(연속 타임아웃/차단 추정) → 시간 낭비 방지를 위해 즉시 중단합니다.", flush=True)
+                completed_all_months = False
+                break
             print(f"[MONTH] {ym_dash} 완료: {ym_records:,}건 ({time.time() - t0:.1f}s) | 누적 {(time.time() - run_t0)/60:.1f}분", flush=True)
             if len(_disabled_endpoints) == len(ep_names):
                 print("[ERROR] 모든 API 엔드포인트가 중단되어 수집을 조기 종료합니다.")
