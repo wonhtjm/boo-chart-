@@ -227,17 +227,35 @@
       flex-direction: column;
       box-shadow: 0 20px 60px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(99, 91, 255, 0.38);
     }
-    #dongDrilldownBar.region-expanded.region-fullscreen {
-      width: calc(100vw - 68px);
-      max-width: calc(100vw - 64px);
+    #topCommandDock.chart-expanded.chart-fullscreen {
+      top: 8px !important;
+      left: 8px !important;
+      height: calc(100dvh - 16px) !important;
+      max-height: calc(100dvh - 16px) !important;
+      gap: 0 !important;
+      z-index: 60 !important;
     }
+    #topCommandDock.chart-expanded.chart-fullscreen .dock-row1,
     #topCommandDock.chart-expanded.chart-fullscreen #row2Card {
-      width: calc(100vw - 68px);
-      max-width: calc(100vw - 64px);
+      display: none !important;
+    }
+    #dongDrilldownBar.region-expanded.region-fullscreen {
+      width: calc(100vw - 44px);
+      max-width: calc(100vw - 44px);
+      height: 100%;
+      padding: 8px 10px !important;
+    }
+    #dongDrilldownBar.region-expanded.region-fullscreen #inlineRegionDetail {
+      gap: 6px !important;
+      overflow: hidden !important;
+    }
+    #dongDrilldownBar.region-expanded.region-fullscreen #inlineRegionDetail > .grid {
+      display: none !important;
     }
     #dongDrilldownBar.region-expanded.region-fullscreen #inlineLwChartWrap {
       max-height: none;
-      min-height: 195px;
+      min-height: 0;
+      flex: 1 1 auto;
     }
     #dongDrilldownBar.is-resizing,
     #topCommandDock.chart-expanded #row2Card.is-resizing {
@@ -4198,6 +4216,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           }
         }
       };
+      requestAnimationFrame(resizeNow);
       setTimeout(resizeNow, 80);
       setTimeout(resizeNow, 380);
     }
@@ -6095,12 +6114,20 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             setTimeout(() => { suppressClick = false; }, 80);
             const dx = e.clientX - startX;
             const fullThreshold = window.innerWidth * 0.66;
-            if (dx > 45 || lastW >= fullThreshold) {
+            if (state.regionChartFull) {
+              if (lastW <= 490) {
+                setRegionChartExpanded(false);
+              } else if (dx < -45) {
+                setRegionChartFull(false);
+              } else {
+                setRegionChartFull(true);
+              }
+            } else if (dx > 45 || lastW >= fullThreshold) {
               setRegionChartFull(true);
             } else if (dx < -45 || lastW <= 490) {
               setRegionChartExpanded(false);
             } else {
-              setRegionChartFull(state.regionChartFull);
+              setRegionChartFull(false);
             }
           }
         };
