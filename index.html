@@ -154,6 +154,35 @@
     #topCommandDock.chart-expanded .dock-row1 {
       flex-shrink: 0;
     }
+    /* When big chart is expanded and 기간 변동률 is active, lift & compact the period strip onto one slim row */
+    #topCommandDock.chart-expanded #changePeriodPanel > div > div {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 8px !important;
+    }
+    #topCommandDock.chart-expanded #changePeriodPanel > div > div > .mt-1\.5 {
+      margin-top: 0 !important;
+      padding-top: 0 !important;
+      border-top: none !important;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      flex: 1 1 auto;
+      justify-content: flex-end;
+    }
+    #topCommandDock.chart-expanded #btnToggleRegimeFilter {
+      width: auto !important;
+      padding: 2px 8px !important;
+    }
+    #topCommandDock.chart-expanded #customPeriodWrap.open,
+    #topCommandDock.chart-expanded #regimePeriodWrap.open {
+      flex-basis: 100%;
+      width: 100%;
+    }
     /* When big chart + regime panel are open together, spread all 12 presidents horizontally in order */
     #topCommandDock.chart-expanded #regimePeriodBox {
       display: grid;
@@ -2761,7 +2790,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       };
       ensurePane('guPane', 405, 'leaflet-gu-pane', 'auto');
       ensurePane('zoomDongPane', 415, 'leaflet-zoom-dong-pane', 'none');
-      ensurePane('dongPane', 422, 'leaflet-dong-pane', 'auto');
+      ensurePane('dongPane', 422, 'leaflet-dong-pane', 'none');
       ensurePane('hanRiverPane', 430, '', 'none');
       ensurePane('guHighlightPane', 435, '', 'none');
       ensurePane('guLabelPane', 610, 'leaflet-gu-label-pane', 'none');
@@ -2860,12 +2889,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       if (!map) return;
       const zdPane = map.getPane('zoomDongPane');
       const gPane = map.getPane('guPane');
+      const dPane = map.getPane('dongPane');
       const ghPane = map.getPane('guHighlightPane');
       if (!zdPane || !gPane) return;
 
       if (state.selectedGu) {
         zdPane.style.opacity = '0';
         zdPane.style.pointerEvents = 'none';
+        if (dPane) { dPane.style.pointerEvents = 'auto'; dPane.style.visibility = 'visible'; }
         const zdlPane = map.getPane('zoomDongLabelPane');
         if (zdlPane) zdlPane.style.opacity = '1';
         gPane.style.opacity = '1';
@@ -2876,6 +2907,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         }
         return;
       }
+      if (dPane) { dPane.style.pointerEvents = 'none'; dPane.style.visibility = 'hidden'; }
 
       const alpha = computeZoomDongAlpha(zoomOverride);
       zdPane.style.opacity = alpha.toFixed(3);
@@ -3872,23 +3904,38 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         try { box._priceAxisCleanup(); } catch (_) {}
       }
       let yZoom = 1.0;
-      let dragging = false;
+      let yPan = 0.0; // vertical pan offset in baseSpan units (positive = view higher prices)
+      let axisDragging = false;
+      let chartPanning = false;
       let startY = 0;
       let startZoom = 1.0;
+      let startPan = 0.0;
+      let overlayRaf = 0;
 
-      const applyYZoom = (nextZoom) => {
-        yZoom = Math.max(0.05, Math.min(50.0, nextZoom));
+      const scheduleOverlaySync = () => {
+        if (overlayRaf) return;
+        overlayRaf = requestAnimationFrame(() => {
+          overlayRaf = 0;
+          if (typeof redrawAllPolicyStrips === 'function') redrawAllPolicyStrips();
+        });
+      };
+
+      const applyYTransform = () => {
+        yZoom = Math.max(0.12, Math.min(50.0, yZoom));
+        yPan = Math.max(-6.0, Math.min(6.0, yPan));
         series.applyOptions({
           autoscaleInfoProvider: (original) => {
             const res = original();
             if (!res || !res.priceRange) return res;
             const { minValue, maxValue } = res.priceRange;
-            const mid = (minValue + maxValue) * 0.5;
-            const half = Math.max(1e-6, (maxValue - minValue) * 0.5) / yZoom;
+            const baseSpan = Math.max(1e-6, maxValue - minValue);
+            const half = (baseSpan * 0.5) / yZoom;
+            const mid = (minValue + maxValue) * 0.5 + yPan * baseSpan;
             return { ...res, priceRange: { minValue: mid - half, maxValue: mid + half } };
           },
         });
         chart.priceScale('right').applyOptions({ autoScale: true });
+        scheduleOverlaySync();
       };
 
       const isOverPriceAxis = (clientX) => {
@@ -3899,40 +3946,63 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       };
 
       const onMouseMoveBox = (ev) => {
-        if (dragging) return;
-        box.style.cursor = isOverPriceAxis(ev.clientX) ? 'ns-resize' : '';
+        if (axisDragging || chartPanning) return;
+        box.style.cursor = isOverPriceAxis(ev.clientX) ? 'ns-resize' : 'grab';
       };
       const onMouseDown = (ev) => {
-        if (ev.button !== 0 || !isOverPriceAxis(ev.clientX)) return;
-        dragging = true;
-        startY = ev.clientY;
-        startZoom = yZoom;
-        box.style.cursor = 'ns-resize';
-        ev.preventDefault();
-        ev.stopPropagation();
+        if (ev.button !== 0) return;
+        if (isOverPriceAxis(ev.clientX)) {
+          axisDragging = true;
+          startY = ev.clientY;
+          startZoom = yZoom;
+          box.style.cursor = 'ns-resize';
+          ev.preventDefault();
+          ev.stopPropagation();
+        } else {
+          // Allow LightweightCharts native horizontal drag while adding free vertical drag!
+          chartPanning = true;
+          startY = ev.clientY;
+          startPan = yPan;
+          box.style.cursor = 'grabbing';
+        }
       };
       const onWinMove = (ev) => {
-        if (!dragging) return;
-        const dy = startY - ev.clientY; // 위로 드래그 = 캔들 세로 확대, 아래로 드래그 = 축소
-        applyYZoom(startZoom * Math.exp(dy * 0.01));
+        if (axisDragging) {
+          const dy = startY - ev.clientY; // 위로 드래그 = 세로 확대, 아래로 드래그 = 축소
+          yZoom = startZoom * Math.exp(dy * 0.01);
+          applyYTransform();
+        } else if (chartPanning) {
+          const rect = box.getBoundingClientRect();
+          const plotH = Math.max(80, rect.height * 0.68);
+          const dy = ev.clientY - startY; // 아래로 드래그 = 위쪽 고가 영역 보기, 위로 드래그 = 아래쪽 저가 영역 보기
+          yPan = startPan + (dy / plotH) / yZoom;
+          applyYTransform();
+        }
       };
       const onWinUp = () => {
-        if (!dragging) return;
-        dragging = false;
+        if (!axisDragging && !chartPanning) return;
+        axisDragging = false;
+        chartPanning = false;
         box.style.cursor = '';
       };
       const onWheel = (ev) => {
-        if (!isOverPriceAxis(ev.clientX)) return;
+        if (!isOverPriceAxis(ev.clientX)) {
+          scheduleOverlaySync();
+          return;
+        }
         ev.preventDefault();
         ev.stopPropagation();
-        const factor = Math.exp(-ev.deltaY * 0.0032); // 위로 스크롤 = 확대, 아래로 스크롤 = 축소
-        applyYZoom(yZoom * factor);
+        const factor = Math.exp(-ev.deltaY * 0.0032);
+        yZoom = yZoom * factor;
+        applyYTransform();
       };
       const onDblClick = (ev) => {
         if (!isOverPriceAxis(ev.clientX)) return;
         ev.preventDefault();
         ev.stopPropagation();
-        applyYZoom(1.0);
+        yZoom = 1.0;
+        yPan = 0.0;
+        applyYTransform();
       };
 
       box.addEventListener('mousemove', onMouseMoveBox);
@@ -3943,6 +4013,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       window.addEventListener('mouseup', onWinUp);
 
       box._priceAxisCleanup = () => {
+        if (overlayRaf) cancelAnimationFrame(overlayRaf);
         box.removeEventListener('mousemove', onMouseMoveBox);
         box.removeEventListener('mousedown', onMouseDown, true);
         box.removeEventListener('wheel', onWheel, { capture: true });
@@ -3977,9 +4048,11 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
       const hi = Math.max(...candles.map((c) => c.high));
       const lo = Math.min(...candles.map((c) => c.low));
-      const yZoom = Math.max(0.05, Math.min(50.0, mini5yState.yZoom || 1.0));
-      const midP = (hi + lo) * 0.5;
-      const halfSpan = Math.max(0.001, (hi - lo) * 0.58) / yZoom;
+      const yZoom = Math.max(0.12, Math.min(50.0, mini5yState.yZoom || 1.0));
+      const yPan = Math.max(-5.0, Math.min(5.0, mini5yState.yPan || 0.0));
+      const baseSpan = Math.max(0.001, hi - lo);
+      const midP = (hi + lo) * 0.5 + yPan * baseSpan;
+      const halfSpan = (baseSpan * 0.58) / yZoom;
       const yMin = midP - halfSpan;
       const yMax = midP + halfSpan;
       const toY = (v) => padT + (1 - (v - yMin) / (yMax - yMin)) * candleH;
@@ -4339,6 +4412,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
               const yRaw = series.priceToCoordinate(targetVal);
               if (xRaw == null || yRaw == null || !Number.isFinite(xRaw) || !Number.isFinite(yRaw)) return;
               if (xRaw < 4 || xRaw > oW - rightGuard) return;
+              if (yRaw < -18 || yRaw > plotBottom + 18) return;
 
               const diff = curPrice - targetVal;
               const pct = targetVal > 0 ? (diff / targetVal) * 100 : 0;
