@@ -26,9 +26,7 @@
     }
     .tabular-nums { font-variant-numeric: tabular-nums; }
     .glass-panel {
-      background: var(--bg-glass);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
+      background: rgba(13, 19, 33, 0.93);
       border: 1px solid var(--border-subtle);
       box-shadow: 0 12px 36px rgba(0, 0, 0, 0.48);
     }
@@ -634,8 +632,7 @@
       background: rgba(9, 14, 26, 0.94);
       border: 1px solid rgba(148, 163, 184, 0.34);
       box-shadow: 0 10px 26px rgba(2, 6, 23, 0.65);
-      backdrop-filter: blur(8px);
-      -webkit-backdrop-filter: blur(8px);
+
       font-size: 10.5px;
       line-height: 1.45;
       color: #e2e8f0;
@@ -2665,14 +2662,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         attribution: 'Esri · KOSTAT · OSM',
         updateWhenZooming: false,
         updateWhenIdle: true,
-        keepBuffer: 3,
+        keepBuffer: 1,
       }).addTo(map);
       L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}', {
         maxZoom: 19,
         opacity: 0.72,
         updateWhenZooming: false,
         updateWhenIdle: true,
-        keepBuffer: 3,
+        keepBuffer: 1,
       }).addTo(map);
 
       // Dedicated GPU-composited panes with isolated Canvas renderers for 60fps zoom cross-fade
@@ -2693,11 +2690,11 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const zdlPane = ensurePane('zoomDongLabelPane', 615, 'leaflet-zoom-dong-label-pane', 'none');
       zdlPane.style.opacity = '0';
 
-      guCanvasRenderer = L.canvas({ pane: 'guPane', padding: 0.65, tolerance: 4 });
-      zoomDongCanvasRenderer = L.canvas({ pane: 'zoomDongPane', padding: 0.65, tolerance: 4 });
-      dongCanvasRenderer = L.canvas({ pane: 'dongPane', padding: 0.65, tolerance: 4 });
-      hanRiverCanvasRenderer = L.canvas({ pane: 'hanRiverPane', padding: 0.65 });
-      guHighlightCanvasRenderer = L.canvas({ pane: 'guHighlightPane', padding: 0.65 });
+      guCanvasRenderer = L.canvas({ pane: 'guPane', padding: 0.2, tolerance: 4 });
+      zoomDongCanvasRenderer = L.canvas({ pane: 'zoomDongPane', padding: 0.2, tolerance: 4 });
+      dongCanvasRenderer = L.canvas({ pane: 'dongPane', padding: 0.2, tolerance: 4 });
+      hanRiverCanvasRenderer = L.canvas({ pane: 'hanRiverPane', padding: 0.2 });
+      guHighlightCanvasRenderer = L.canvas({ pane: 'guHighlightPane', padding: 0.2 });
 
       // Sync GPU cross-fade smoothly with Leaflet's 60fps CSS3 zoom animation (rAF-throttled, zero lag)
       let _xfadeRaf = 0;
@@ -2857,7 +2854,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       persistentZoomDongLayer = L.geoJSON({ type: 'FeatureCollection', features: allFeatures }, {
         pane: 'zoomDongPane',
         renderer: zoomDongCanvasRenderer,
-        smoothFactor: 0.4,
+        smoothFactor: 1.0,
         style: (feature) => {
           const gu = feature.properties?.gu || '';
           const dName = feature.properties?.name || '';
@@ -2936,7 +2933,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const DongCanvasLabels = L.Layer.extend({
         onAdd(m) {
           this._map = m;
-          this._pad = 0.45;
+          this._pad = 0.2;
+          this._textWidthCache = new Map();
           this._wasEmpty = true;
           this._resetRaf = 0;
           const pane = m.getPane('zoomDongLabelPane');
@@ -3043,6 +3041,23 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             : candidates;
 
           const placed = [];
+          const grid = new Map();
+          const CELL = 64;
+          const seenStamp = new Int32Array(ordered.length + 1);
+          let stampId = 0;
+          const twCache = this._textWidthCache || (this._textWidthCache = new Map());
+          if (twCache.size > 4000) twCache.clear();
+          const measureCached = (font, text) => {
+            const k = `${font}|${text}`;
+            let w = twCache.get(k);
+            if (w === undefined) {
+              ctx.font = font;
+              w = ctx.measureText(text).width;
+              twCache.set(k, w);
+            }
+            return w;
+          };
+
           const marginX = microMode ? 1.5 : (compactMode ? 2.5 : 3.5);
           const marginY = microMode ? 1.5 : (compactMode ? 2 : 3);
           const offsets = [
@@ -3053,14 +3068,41 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
           const overlapArea = (x0, y0, x1, y1) => {
             let area = 0;
-            for (let k = 0; k < placed.length; k++) {
-              const b = placed[k];
-              const ox = Math.min(x1, b[2]) - Math.max(x0, b[0]);
-              if (ox <= 0) continue;
-              const oy = Math.min(y1, b[3]) - Math.max(y0, b[1]);
-              if (oy > 0) area += ox * oy;
+            stampId++;
+            const gx0 = Math.floor(x0 / CELL), gx1 = Math.floor(x1 / CELL);
+            const gy0 = Math.floor(y0 / CELL), gy1 = Math.floor(y1 / CELL);
+            for (let gx = gx0; gx <= gx1; gx++) {
+              for (let gy = gy0; gy <= gy1; gy++) {
+                const bucket = grid.get((gx << 16) ^ gy);
+                if (!bucket) continue;
+                for (let k = 0; k < bucket.length; k++) {
+                  const idx = bucket[k];
+                  if (seenStamp[idx] === stampId) continue;
+                  seenStamp[idx] = stampId;
+                  const b = placed[idx];
+                  const ox = Math.min(x1, b[2]) - Math.max(x0, b[0]);
+                  if (ox <= 0) continue;
+                  const oy = Math.min(y1, b[3]) - Math.max(y0, b[1]);
+                  if (oy > 0) area += ox * oy;
+                }
+              }
             }
             return area;
+          };
+
+          const insertPlaced = (x0, y0, x1, y1) => {
+            const idx = placed.length;
+            placed.push([x0, y0, x1, y1]);
+            const gx0 = Math.floor(x0 / CELL), gx1 = Math.floor(x1 / CELL);
+            const gy0 = Math.floor(y0 / CELL), gy1 = Math.floor(y1 / CELL);
+            for (let gx = gx0; gx <= gx1; gx++) {
+              for (let gy = gy0; gy <= gy1; gy++) {
+                const key = (gx << 16) ^ gy;
+                let bucket = grid.get(key);
+                if (!bucket) { bucket = []; grid.set(key, bucket); }
+                bucket.push(idx);
+              }
+            }
           };
 
           const nameFont = microMode
@@ -3085,10 +3127,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             const valStr = formatMetricShort(val);
             const valCol = metricValTextColor(val);
 
-            ctx.font = nameFont;
-            const nameW = ctx.measureText(it.dName).width;
-            ctx.font = valFont;
-            const valW = ctx.measureText(valStr).width;
+            const nameW = measureCached(nameFont, it.dName);
+            const valW = measureCached(valFont, valStr);
             const bw = Math.ceil(Math.max(nameW, valW) + padW);
 
             let chosenX = baseX, chosenY = baseY;
@@ -3112,7 +3152,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
                 }
               }
             }
-            placed.push([chosenX - bw / 2 - marginX, chosenY - bh / 2 - marginY, chosenX + bw / 2 + marginX, chosenY + bh / 2 + marginY]);
+            insertPlaced(chosenX - bw / 2 - marginX, chosenY - bh / 2 - marginY, chosenX + bw / 2 + marginX, chosenY + bh / 2 + marginY);
 
             const x0 = chosenX - bw / 2;
             const y0 = chosenY - bh / 2;
