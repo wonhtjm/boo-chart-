@@ -57,7 +57,8 @@ SMOOTH_SERIES_KEYS = (
 )
 
 BACKFILL_FLOOR_YM = "200601"
-BACKFILL_CHUNK_MONTHS = 36  # 개발계정 일일 한도(1,000회/API) 97.5% 활용: 백필 36개월(900) + 경계 1개월(25) + 최신 2개월(50) = 975회
+BACKFILL_CHUNK_MONTHS = 18  # 6시간 Actions 제한 안전 여유: 백필 18개월(450) + 경계 1개월(25) + 최신 2개월(50) = 525회/API
+MAX_RUNTIME_MINUTES = 240  # 4시간 경과 시 완료된 월까지만 저장 후 정상 종료(부분 커밋 보장)
 APT_AREA_MIN = 50.0
 APT_AREA_MAX = 115.0
 APT84_AREA_MIN = 80.0
@@ -689,7 +690,7 @@ def plan_target_months(store: dict, mode: str, end_ym: str, explicit_start: str)
         hist_months = list(iter_ym(chunk_start, overlap_end))
         next_cursor = shift_ym_yyyymm(chunk_start, -1)
         done = next_cursor < BACKFILL_FLOOR_YM
-        print(f"[INFO] 일일 갱신({recent_3m[0]}~{recent_3m[-1]}) + 과거 1년 반복매매 백필({chunk_start}~{cursor}, 경계 {overlap_end} 포함)")
+        print(f"[INFO] 일일 갱신({recent_3m[0]}~{recent_3m[-1]}) + 과거 {BACKFILL_CHUNK_MONTHS}개월 반복매매 백필({chunk_start}~{cursor}, 경계 {overlap_end} 포함)")
         combined = sorted(set(hist_months + recent_3m))
         return combined, (None if done else next_cursor), done, True
 
@@ -704,6 +705,7 @@ def main():
     parser.add_argument("--start", default="202501", help="backfill 시작년월 (YYYYMM)")
     parser.add_argument("--end", default="", help="backfill 종료년월 (YYYYMM, 기본=당월)")
     parser.add_argument("--out", default="data/molit_seoul_live.json")
+    parser.add_argument("--max-minutes", type=int, default=MAX_RUNTIME_MINUTES, help="소프트 시간 제한(분). 초과 시 완료된 월만 저장 후 종료")
     args = parser.parse_args()
 
     api_key = os.environ.get("MOLIT_API_KEY", "").strip()
@@ -721,6 +723,11 @@ def main():
     total_records = 0
     ep_names = list(ENDPOINTS.keys())
     completed_all_months = True
+    completed_yms: list[str] = []
+    run_t0 = time.time()
+    max_seconds = max(0, args.max_minutes) * 60
+    # 최신월 → 과거월 역순 수집: 중도 시간 제한 시에도 빈틈없는 연속 커서 갱신 보장
+    ordered_yms = sorted(target_yms, reverse=True)
 
     # 이번 실행에서 수집된 원본 거래 버퍼: raw_buf[type_key][ym_dash][gu] = list[dict]
     raw_buf: dict[str, dict[str, dict[str, list[dict]]]] = {
@@ -728,7 +735,12 @@ def main():
     }
 
     with ThreadPoolExecutor(max_workers=5) as pool:
-        for ym in target_yms:
+        for ym in ordered_yms:
+            if max_seconds > 0 and completed_yms and (time.time() - run_t0) >= max_seconds:
+                elapsed_m = (time.time() - run_t0) / 60.0
+                print(f"[SAFE-STOP] 소프트 시간 제한({args.max_minutes}분) 도달 ({elapsed_m:.1f}분 경과) → 완료된 {len(completed_yms)}개월분만 저장 후 정상 종료합니다.", flush=True)
+                completed_all_months = False
+                break
             ym_dash = f"{ym[:4]}-{ym[4:6]}"
             t0 = time.time()
             ym_records = 0
@@ -773,7 +785,8 @@ def main():
                     ym_records += len(j_items) + len(w_items)
 
             total_records += ym_records
-            print(f"[MONTH] {ym_dash} 완료: {ym_records:,}건 ({time.time() - t0:.1f}s)", flush=True)
+            completed_yms.append(ym)
+            print(f"[MONTH] {ym_dash} 완료: {ym_records:,}건 ({time.time() - t0:.1f}s) | 누적 {(time.time() - run_t0)/60:.1f}분", flush=True)
             if len(_disabled_endpoints) == len(ep_names):
                 print("[ERROR] 모든 API 엔드포인트가 중단되어 수집을 조기 종료합니다.")
                 completed_all_months = False
@@ -792,6 +805,21 @@ def main():
     if completed_all_months:
         store["backfillCursorYm"] = next_cursor
         store["backfillComplete"] = will_complete
+    elif args.mode == "daily" and not store.get("backfillComplete") and completed_yms:
+        # 역순 수집 중 조기 종료 시, 기존 커서부터 빈틈없이 완료된 연속 구간까지만 커서 전진
+        done_set = set(completed_yms)
+        cur = store.get("backfillCursorYm")
+        if not cur and store.get("months"):
+            cur = shift_ym_yyyymm(store["months"][0].replace("-", ""), -1)
+        while cur and cur >= BACKFILL_FLOOR_YM and cur in done_set:
+            cur = shift_ym_yyyymm(cur, -1)
+        if cur and cur < BACKFILL_FLOOR_YM:
+            store["backfillCursorYm"] = None
+            store["backfillComplete"] = True
+        else:
+            store["backfillCursorYm"] = cur
+            store["backfillComplete"] = False
+        print(f"[SAFE-STOP] 부분 커서 갱신 완료 → 다음 backfillCursorYm={store['backfillCursorYm']}, backfillComplete={store['backfillComplete']}", flush=True)
     store["normalized84"] = True
     store["medianMode"] = True
     store["indexMethod"] = "repeat-sales-hybrid"
