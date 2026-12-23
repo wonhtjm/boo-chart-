@@ -2643,7 +2643,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         zoomSnap: 0,
         zoomDelta: 0.85,
         minZoom: 10.5,
-        maxZoom: 19,
+        maxZoom: 15.5,
         zoomControl: false,
         preferCanvas: true,
         scrollWheelZoom: false,
@@ -2690,7 +2690,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             return;
           }
           // Silky exponential glide with instant first-frame response
-          curZoom += diff * 0.26;
+          curZoom += diff * 0.22;
           if (Math.abs(targetZoom - curZoom) < 0.001) curZoom = targetZoom;
           if (anchorLatLng && anchorPt) {
             const viewHalf = map.getSize().divideBy(2);
@@ -2708,8 +2708,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           else if (ev.deltaMode === 2) dy *= 220;
           if (!dy) return;
 
-          const sens = ev.ctrlKey ? 0.015 : 0.0068; // 중고감도 (트랙패드 핀치 & 휠 모두 경쾌하게 반응)
-          const step = Math.max(-0.9, Math.min(0.9, -dy * sens));
+          const sens = ev.ctrlKey ? 0.0105 : 0.0047; // 약 30% 낮춘 안정적 중감도
+          const step = Math.max(-0.6, Math.min(0.6, -dy * sens));
           const minZ = map.getMinZoom();
           const maxZ = map.getMaxZoom();
 
