@@ -6066,7 +6066,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         const row2 = document.getElementById('row2Card');
         if (!edgeBar || !chartBar) return;
 
-        let dragging = false, didDrag = false, startX = 0, startW = 0, lastW = 0, suppressClick = false, rafId = 0;
+        let dragging = false, didDrag = false, miniDrag = false, startX = 0, startW = 0, lastW = 0, suppressClick = false, rafId = 0;
         const liveResizeChart = () => {
           rafId = 0;
           if (!inlineLwChart) return;
@@ -6079,9 +6079,10 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
         edgeBar.addEventListener('pointerdown', (e) => {
           if (e.button && e.button !== 0) return;
-          if (!state.regionChartExpanded) return;
+          if (!state.selectedGu) return;
           dragging = true;
           didDrag = false;
+          miniDrag = !state.regionChartExpanded;
           startX = e.clientX;
           startW = chartBar.getBoundingClientRect().width;
           lastW = startW;
@@ -6094,8 +6095,15 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
             if (Math.abs(dx) < 8) return;
             didDrag = true;
             chartBar.classList.add('is-resizing');
-            if (row2) row2.classList.add('is-resizing');
+            if (!miniDrag && row2) row2.classList.add('is-resizing');
             try { edgeBar.setPointerCapture(e.pointerId); } catch (_) {}
+          }
+          if (miniDrag) {
+            // Live swipe feedback on mini chart (left = hide, right = open big chart)
+            const shiftX = Math.max(-72, Math.min(56, dx * 0.55));
+            chartBar.style.transform = `translateX(${Math.round(shiftX)}px)`;
+            chartBar.style.opacity = dx < -12 ? `${Math.max(0.35, 1 + dx / 130).toFixed(2)}` : '1';
+            return;
           }
           const maxW = Math.max(560, window.innerWidth - 68);
           const minW = 360;
@@ -6109,6 +6117,22 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           if (!dragging) return;
           dragging = false;
           try { edgeBar.releasePointerCapture(e.pointerId); } catch (_) {}
+          if (miniDrag) {
+            chartBar.classList.remove('is-resizing');
+            chartBar.style.transform = '';
+            chartBar.style.opacity = '';
+            if (didDrag) {
+              suppressClick = true;
+              setTimeout(() => { suppressClick = false; }, 80);
+              const dx = e.clientX - startX;
+              if (dx < -32) {
+                clearMapSelection(); // 왼쪽으로 밀면 차트 완전히 접고 숨김
+              } else if (dx > 32) {
+                setRegionChartExpanded(true); // 오른쪽으로 밀면 바로 큰 창 차트로 확장
+              }
+            }
+            return;
+          }
           if (didDrag) {
             suppressClick = true;
             setTimeout(() => { suppressClick = false; }, 80);
