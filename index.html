@@ -2639,15 +2639,15 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       map = L.map('mapRoot', {
         center: [37.5515, 126.9882],
         zoom: 11.4,
-        zoomSnap: 0.25,
-        zoomDelta: 1,
+        zoomSnap: 0.1,
+        zoomDelta: 1.25,
         minZoom: 10.5,
         maxZoom: 19,
         zoomControl: false,
-        preferCanvas: false,
+        preferCanvas: true,
         scrollWheelZoom: true,
-        wheelDebounceTime: 40,
-        wheelPxPerZoomLevel: 60,
+        wheelDebounceTime: 16,
+        wheelPxPerZoomLevel: 34,
         fadeAnimation: true,
         zoomAnimation: true,
         zoomAnimationThreshold: 12,
@@ -2686,15 +2686,23 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const zdlPane = ensurePane('zoomDongLabelPane', 615, 'leaflet-zoom-dong-label-pane', 'none');
       zdlPane.style.opacity = '0';
 
-      guCanvasRenderer = L.svg({ pane: 'guPane', padding: 0.35 });
-      zoomDongCanvasRenderer = L.canvas({ pane: 'zoomDongPane', padding: 0.35 });
-      dongCanvasRenderer = L.svg({ pane: 'dongPane', padding: 0.5 });
-      hanRiverCanvasRenderer = L.svg({ pane: 'hanRiverPane', padding: 0.35 });
-      guHighlightCanvasRenderer = L.svg({ pane: 'guHighlightPane', padding: 0.35 });
+      guCanvasRenderer = L.canvas({ pane: 'guPane', padding: 0.25, tolerance: 4 });
+      zoomDongCanvasRenderer = L.canvas({ pane: 'zoomDongPane', padding: 0.25, tolerance: 4 });
+      dongCanvasRenderer = L.canvas({ pane: 'dongPane', padding: 0.3, tolerance: 4 });
+      hanRiverCanvasRenderer = L.canvas({ pane: 'hanRiverPane', padding: 0.25 });
+      guHighlightCanvasRenderer = L.canvas({ pane: 'guHighlightPane', padding: 0.25 });
 
-      // Sync GPU cross-fade smoothly with Leaflet's 60fps CSS3 zoom animation (zero black flash)
+      // Sync GPU cross-fade smoothly with Leaflet's 60fps CSS3 zoom animation (rAF-throttled, zero lag)
+      let _xfadeRaf = 0;
+      const scheduleCrossfade = (zoomOverride = null) => {
+        if (_xfadeRaf) return;
+        _xfadeRaf = requestAnimationFrame(() => {
+          _xfadeRaf = 0;
+          updateZoomCrossfade(false, zoomOverride);
+        });
+      };
       map.on('zoomanim', (ev) => updateZoomCrossfade(false, ev.zoom));
-      map.on('zoom', () => updateZoomCrossfade(false));
+      map.on('zoom', () => scheduleCrossfade(null));
       map.on('zoomend', () => updateZoomCrossfade(true));
       // Persistent zoomDongLabelPane fades via GPU opacity — no destructive marker rebuild on moveend
 
@@ -2777,10 +2785,13 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         zdPane.style.opacity = '0';
         zdPane.style.pointerEvents = 'none';
         const zdlPane = map.getPane('zoomDongLabelPane');
-        if (zdlPane) zdlPane.style.opacity = '0';
+        if (zdlPane) zdlPane.style.opacity = '1';
         gPane.style.opacity = '1';
         gPane.style.pointerEvents = 'auto';
         if (ghPane) ghPane.style.opacity = '1';
+        if (forceLabels && persistentZoomDongLabelLayer && persistentZoomDongLabelLayer._redraw) {
+          persistentZoomDongLabelLayer._redraw();
+        }
         return;
       }
 
@@ -2887,8 +2898,22 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         },
       }).addTo(map);
 
-      // Single GPU-accelerated Canvas overlay for all 427 dong labels (replaces 427 heavy DOM markers -> < 0.6ms render!)
+      // Single GPU-accelerated Canvas overlay for all 427 dong labels (collision-free + area-prioritized + local nudge)
       if (persistentZoomDongLabelLayer) { map.removeLayer(persistentZoomDongLabelLayer); persistentZoomDongLabelLayer = null; }
+      const calcApproxArea = (geom) => {
+        if (!geom || !geom.coordinates) return 0;
+        const ringArea = (ring) => {
+          if (!ring || ring.length < 3) return 0;
+          let a = 0;
+          for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+            a += (ring[j][0] + ring[i][0]) * (ring[j][1] - ring[i][1]);
+          }
+          return Math.abs(a * 0.5);
+        };
+        if (geom.type === 'Polygon') return ringArea(geom.coordinates[0]);
+        if (geom.type === 'MultiPolygon') return geom.coordinates.reduce((s, p) => s + ringArea(p[0]), 0);
+        return 0;
+      };
       const labelItems = allFeatures
         .filter((f) => f.properties?.center)
         .map((f) => ({
@@ -2897,19 +2922,29 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           gu: f.properties.gu || '',
           dName: f.properties.name || '',
           key: `${f.properties.gu || ''}|${f.properties.name || ''}`,
-        }));
+          area: calcApproxArea(f.geometry),
+        }))
+        .sort((a, b) => b.area - a.area);
 
       const DongCanvasLabels = L.Layer.extend({
         onAdd(m) {
           this._map = m;
           this._pad = 0.15;
           this._wasEmpty = true;
+          this._resetRaf = 0;
           const pane = m.getPane('zoomDongLabelPane');
           this._canvas = L.DomUtil.create('canvas', 'leaflet-zoom-animated');
           this._canvas.style.pointerEvents = 'none';
           this._canvas.style.willChange = 'transform';
           pane.appendChild(this._canvas);
-          m.on('moveend zoomend viewreset resize', this._reset, this);
+          this._scheduleReset = () => {
+            if (this._resetRaf) cancelAnimationFrame(this._resetRaf);
+            this._resetRaf = requestAnimationFrame(() => {
+              this._resetRaf = 0;
+              this._reset();
+            });
+          };
+          m.on('moveend zoomend viewreset resize', this._scheduleReset, this);
           m.on('zoom', this._onZoom, this);
           if (m.options.zoomAnimation && L.Browser.any3d) {
             m.on('zoomanim', this._animateZoom, this);
@@ -2917,8 +2952,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           this._reset();
         },
         onRemove(m) {
+          if (this._resetRaf) cancelAnimationFrame(this._resetRaf);
           if (this._canvas && this._canvas.parentNode) this._canvas.parentNode.removeChild(this._canvas);
-          m.off('moveend zoomend viewreset resize', this._reset, this);
+          m.off('moveend zoomend viewreset resize', this._scheduleReset, this);
           m.off('zoom', this._onZoom, this);
           m.off('zoomanim', this._animateZoom, this);
         },
@@ -2930,7 +2966,6 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           L.DomUtil.setTransform(this._canvas, offset, scale);
         },
         _onZoom() {
-          // Lock 1:1 to map polygons on EVERY mobile pinch-zoom frame (0ms lag!)
           if (this._map) this._updateTransform(this._map.getCenter(), this._map.getZoom());
         },
         _animateZoom(e) {
@@ -2977,62 +3012,96 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           const ctx = this._canvas.getContext('2d');
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, totalW, totalH);
-          if (state.selectedGu) { this._wasEmpty = true; return; }
+
           const z = m.getZoom();
-          if (!state.showAllDongs && z < DONG_FADE_START) { this._wasEmpty = true; return; }
+          const selGu = state.selectedGu;
+          if (!selGu && !state.showAllDongs && z < DONG_FADE_START) { this._wasEmpty = true; return; }
           this._wasEmpty = false;
 
           const bounds = this._drawnLatLngBounds ? this._drawnLatLngBounds.pad(0.05) : m.getBounds().pad(0.3);
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          const compactMode = z < 12.75;
+          const compactMode = !selGu && z < 12.65;
 
-          for (let i = 0; i < labelItems.length; i++) {
-            const it = labelItems[i];
+          // Build priority-ordered list: selected dong first, then larger polygons first
+          const candidates = selGu
+            ? labelItems.filter((it) => it.gu === selGu)
+            : labelItems;
+          const ordered = (selGu && state.selectedDong)
+            ? [...candidates].sort((a, b) => (a.dName === state.selectedDong ? -1 : b.dName === state.selectedDong ? 1 : b.area - a.area))
+            : candidates;
+
+          const placed = [];
+          const marginX = compactMode ? 8 : (z < 13.4 ? 7 : 5);
+          const marginY = compactMode ? 6 : (z < 13.4 ? 6 : 4);
+          const offsets = compactMode
+            ? [[0, 0], [0, -10], [0, 10], [-12, 0], [12, 0]]
+            : [[0, 0], [0, -12], [0, 12], [-14, 0], [14, 0], [-10, -10], [10, 10]];
+
+          const overlapsAny = (x0, y0, x1, y1) => {
+            for (let k = 0; k < placed.length; k++) {
+              const b = placed[k];
+              if (x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1]) return true;
+            }
+            return false;
+          };
+
+          for (let i = 0; i < ordered.length; i++) {
+            const it = ordered[i];
             if (!bounds.contains([it.lat, it.lng])) continue;
             const cPt = m.latLngToContainerPoint([it.lat, it.lng]);
-            const pt = { x: cPt.x + padX, y: cPt.y + padY };
-            if (pt.x < -40 || pt.x > totalW + 40 || pt.y < -24 || pt.y > totalH + 24) continue;
+            const baseX = cPt.x + padX;
+            const baseY = cPt.y + padY;
+            if (baseX < -50 || baseX > totalW + 50 || baseY < -30 || baseY > totalH + 30) continue;
 
+            const isSelDong = Boolean(selGu && state.selectedDong && it.dName === state.selectedDong);
             const val = zoomDongValCache.has(it.key) ? zoomDongValCache.get(it.key) : null;
             const valStr = formatMetricShort(val);
             const valCol = metricValTextColor(val);
 
-            if (compactMode) {
-              // Show 100% of dongs with BOTH name & percentage cleanly (dark halo outline)
-              ctx.lineWidth = 3;
-              ctx.lineJoin = 'round';
-              ctx.strokeStyle = 'rgba(8, 12, 22, 0.95)';
-              ctx.font = '800 8.5px Inter, "Noto Sans KR", sans-serif';
-              ctx.strokeText(it.dName, pt.x, pt.y - 4.5);
-              ctx.fillStyle = '#f8fafc';
-              ctx.fillText(it.dName, pt.x, pt.y - 4.5);
-              ctx.font = '800 8px Inter, sans-serif';
-              ctx.strokeText(valStr, pt.x, pt.y + 5);
-              ctx.fillStyle = valCol;
-              ctx.fillText(valStr, pt.x, pt.y + 5);
-              continue;
-            }
-
-            ctx.font = '800 9.5px Inter, "Noto Sans KR", sans-serif';
-            if (it._nameW === undefined) it._nameW = ctx.measureText(it.dName).width;
-            const nameW = it._nameW;
-            ctx.font = '800 8.8px Inter, sans-serif';
+            const nameFont = compactMode ? '800 9px Inter, "Noto Sans KR", sans-serif' : '800 10px Inter, "Noto Sans KR", sans-serif';
+            const valFont = compactMode ? '800 8.5px Inter, sans-serif' : '800 9px Inter, sans-serif';
+            ctx.font = nameFont;
+            const nameW = ctx.measureText(it.dName).width;
+            ctx.font = valFont;
             const valW = ctx.measureText(valStr).width;
-            const bw = Math.ceil(Math.max(nameW, valW) + 12);
-            const bh = 24;
-            const x0 = pt.x - bw / 2, y0 = pt.y - bh / 2;
+            const bw = Math.ceil(Math.max(nameW, valW) + (compactMode ? 10 : 14));
+            const bh = compactMode ? 22 : 26;
 
-            ctx.fillStyle = 'rgba(11, 16, 27, 0.82)';
+            let chosenX = null, chosenY = null;
+            for (let o = 0; o < offsets.length; o++) {
+              const cx = baseX + offsets[o][0];
+              const cy = baseY + offsets[o][1];
+              const x0 = cx - bw / 2 - marginX;
+              const y0 = cy - bh / 2 - marginY;
+              const x1 = cx + bw / 2 + marginX;
+              const y1 = cy + bh / 2 + marginY;
+              if (isSelDong || !overlapsAny(x0, y0, x1, y1)) {
+                chosenX = cx;
+                chosenY = cy;
+                placed.push([cx - bw / 2 - marginX, cy - bh / 2 - marginY, cx + bw / 2 + marginX, cy + bh / 2 + marginY]);
+                break;
+              }
+            }
+            if (chosenX === null) continue;
+
+            const x0 = chosenX - bw / 2;
+            const y0 = chosenY - bh / 2;
+
+            ctx.fillStyle = isSelDong ? 'rgba(30, 41, 59, 0.96)' : (compactMode ? 'rgba(10, 15, 26, 0.78)' : 'rgba(11, 16, 27, 0.86)');
             ctx.beginPath();
             ctx.roundRect(x0, y0, bw, bh, 6);
             ctx.fill();
+            ctx.strokeStyle = isSelDong ? 'rgba(253, 224, 71, 0.92)' : 'rgba(148, 163, 184, 0.22)';
+            ctx.lineWidth = isSelDong ? 1.5 : 0.8;
+            ctx.stroke();
+
             ctx.fillStyle = '#f8fafc';
-            ctx.font = '800 9.5px Inter, "Noto Sans KR", sans-serif';
-            ctx.fillText(it.dName, pt.x, pt.y - 4.5);
-            ctx.fillStyle = metricValTextColor(val);
-            ctx.font = '800 8.8px Inter, sans-serif';
-            ctx.fillText(valStr, pt.x, pt.y + 6);
+            ctx.font = nameFont;
+            ctx.fillText(it.dName, chosenX, chosenY - (compactMode ? 4.5 : 5));
+            ctx.fillStyle = valCol;
+            ctx.font = valFont;
+            ctx.fillText(valStr, chosenX, chosenY + (compactMode ? 5.5 : 6.5));
           }
         },
       });
@@ -3265,16 +3334,20 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         onEachFeature: (feature, layer) => {
           const dName = feature.properties?.name || '';
           const val = getMetricForDongName(gu, dName, guAvg, propDongMap);
-          const center = feature.properties?.center || layer.getBounds().getCenter();
-          L.marker(center, {
-            interactive: false,
-            icon: L.divIcon({
-              className: 'gu-label-icon',
-              iconSize: [0, 0],
-              iconAnchor: [0, 0],
-              html: `<div class="gu-label-chip" style="padding:2px 6px;"><div style="font-size:9.5px;font-weight:800;color:#f8fafc;white-space:nowrap;">${dName}</div><div style="font-size:9px;font-weight:800;color:${metricValTextColor(val)};white-space:nowrap;">${formatMetricShort(val)}</div></div>`,
-            }),
-          }).addTo(dongLabelLayer);
+          const hoverEl = document.getElementById('hoverTooltip');
+          layer.on('mouseover', (ev) => {
+            if (!hoverEl) return;
+            hoverEl.innerHTML = `${gu} ${dName} <span style="color:${metricValTextColor(val)};">${formatMetricShort(val)}</span>`;
+            hoverEl.style.left = `${ev.originalEvent.clientX + 12}px`;
+            hoverEl.style.top = `${ev.originalEvent.clientY - 28}px`;
+            hoverEl.classList.remove('hidden');
+          });
+          layer.on('mousemove', (ev) => {
+            if (!hoverEl || hoverEl.classList.contains('hidden')) return;
+            hoverEl.style.left = `${ev.originalEvent.clientX + 12}px`;
+            hoverEl.style.top = `${ev.originalEvent.clientY - 28}px`;
+          });
+          layer.on('mouseout', () => { if (hoverEl) hoverEl.classList.add('hidden'); });
           layer.on('click', (ev) => {
             L.DomEvent.stopPropagation(ev);
             state.selectedDong = (state.selectedDong === dName) ? null : dName;
@@ -3646,6 +3719,92 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       drawMini5yCanvas(canvas, candles, -1);
     }
 
+    function bindPriceAxisScaleInteraction(box, chart, series) {
+      if (!box || !chart || !series) return;
+      if (box._priceAxisCleanup) {
+        try { box._priceAxisCleanup(); } catch (_) {}
+      }
+      let yZoom = 1.0;
+      let dragging = false;
+      let startY = 0;
+      let startZoom = 1.0;
+
+      const applyYZoom = (nextZoom) => {
+        yZoom = Math.max(0.28, Math.min(5.0, nextZoom));
+        series.applyOptions({
+          autoscaleInfoProvider: (original) => {
+            const res = original();
+            if (!res || !res.priceRange) return res;
+            const { minValue, maxValue } = res.priceRange;
+            const mid = (minValue + maxValue) * 0.5;
+            const half = Math.max(1e-6, (maxValue - minValue) * 0.5) / yZoom;
+            return { ...res, priceRange: { minValue: mid - half, maxValue: mid + half } };
+          },
+        });
+        chart.priceScale('right').applyOptions({ autoScale: true });
+      };
+
+      const isOverPriceAxis = (clientX) => {
+        const rect = box.getBoundingClientRect();
+        let axisW = 64;
+        try { axisW = Math.max(56, chart.priceScale('right').width() || 64); } catch (_) {}
+        return (clientX - rect.left) >= (rect.width - axisW);
+      };
+
+      const onMouseMoveBox = (ev) => {
+        if (dragging) return;
+        box.style.cursor = isOverPriceAxis(ev.clientX) ? 'ns-resize' : '';
+      };
+      const onMouseDown = (ev) => {
+        if (ev.button !== 0 || !isOverPriceAxis(ev.clientX)) return;
+        dragging = true;
+        startY = ev.clientY;
+        startZoom = yZoom;
+        box.style.cursor = 'ns-resize';
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      const onWinMove = (ev) => {
+        if (!dragging) return;
+        const dy = startY - ev.clientY; // 위로 드래그 = 캔들 세로 확대, 아래로 드래그 = 축소
+        applyYZoom(startZoom * Math.exp(dy * 0.01));
+      };
+      const onWinUp = () => {
+        if (!dragging) return;
+        dragging = false;
+        box.style.cursor = '';
+      };
+      const onWheel = (ev) => {
+        if (!isOverPriceAxis(ev.clientX)) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const factor = Math.exp(-ev.deltaY * 0.0032); // 위로 스크롤 = 확대, 아래로 스크롤 = 축소
+        applyYZoom(yZoom * factor);
+      };
+      const onDblClick = (ev) => {
+        if (!isOverPriceAxis(ev.clientX)) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        applyYZoom(1.0);
+      };
+
+      box.addEventListener('mousemove', onMouseMoveBox);
+      box.addEventListener('mousedown', onMouseDown, true);
+      box.addEventListener('wheel', onWheel, { passive: false, capture: true });
+      box.addEventListener('dblclick', onDblClick, true);
+      window.addEventListener('mousemove', onWinMove);
+      window.addEventListener('mouseup', onWinUp);
+
+      box._priceAxisCleanup = () => {
+        box.removeEventListener('mousemove', onMouseMoveBox);
+        box.removeEventListener('mousedown', onMouseDown, true);
+        box.removeEventListener('wheel', onWheel, { capture: true });
+        box.removeEventListener('dblclick', onDblClick, true);
+        window.removeEventListener('mousemove', onWinMove);
+        window.removeEventListener('mouseup', onWinUp);
+      };
+    }
+
     function drawMini5yCanvas(canvas, candles, hoverIdx = -1) {
       const pRect = canvas.parentElement ? canvas.parentElement.getBoundingClientRect() : canvas.getBoundingClientRect();
       const w = Math.max(260, Math.round(pRect.width || 420));
@@ -3671,9 +3830,11 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
       const hi = Math.max(...candles.map((c) => c.high));
       const lo = Math.min(...candles.map((c) => c.low));
-      const span = Math.max(0.001, hi - lo);
-      const yMin = lo - span * 0.08;
-      const yMax = hi + span * 0.08;
+      const yZoom = Math.max(0.3, Math.min(4.5, mini5yState.yZoom || 1.0));
+      const midP = (hi + lo) * 0.5;
+      const halfSpan = Math.max(0.001, (hi - lo) * 0.58) / yZoom;
+      const yMin = midP - halfSpan;
+      const yMax = midP + halfSpan;
       const toY = (v) => padT + (1 - (v - yMin) / (yMax - yMin)) * candleH;
       const stepX = plotW / Math.max(1, candles.length);
       const toX = (i) => padL + (i + 0.5) * stepX;
@@ -4473,8 +4634,10 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         height: box.clientHeight || 244,
         layout: { background: { color: '#0e1420' }, textColor: '#94a3b8', fontSize: 11 },
         grid: { vertLines: { color: 'rgba(148,163,184,0.08)' }, horzLines: { color: 'rgba(148,163,184,0.08)' } },
-        rightPriceScale: { borderColor: 'rgba(148,163,184,0.18)' },
+        rightPriceScale: { borderColor: 'rgba(148,163,184,0.18)', autoScale: true },
         timeScale: { borderColor: 'rgba(148,163,184,0.18)', timeVisible: false },
+        handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: { time: true, price: true }, axisDoubleClickReset: { time: true, price: true } },
+        handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
       });
 
       inlineCandleSeries = inlineLwChart.addCandlestickSeries({
@@ -4482,6 +4645,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       });
       inlineCandleSeries.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.28 } });
       inlineCandleSeries.setData(allCandles);
+      bindPriceAxisScaleInteraction(box, inlineLwChart, inlineCandleSeries);
 
       // Policy & macro events rendered as downward drop-lines into 3-lane bottom strip
 
@@ -5414,8 +5578,10 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         height: container.clientHeight || 300,
         layout: { background: { color: '#0e1420' }, textColor: '#94a3b8', fontSize: 11 },
         grid: { vertLines: { color: 'rgba(148,163,184,0.08)' }, horzLines: { color: 'rgba(148,163,184,0.08)' } },
-        rightPriceScale: { borderColor: 'rgba(148,163,184,0.18)' },
+        rightPriceScale: { borderColor: 'rgba(148,163,184,0.18)', autoScale: true },
         timeScale: { borderColor: 'rgba(148,163,184,0.18)', timeVisible: false },
+        handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: { time: true, price: true }, axisDoubleClickReset: { time: true, price: true } },
+        handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
       });
 
       candleSeries = lwChart.addCandlestickSeries({
@@ -5423,6 +5589,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       });
       candleSeries.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.28 } });
       candleSeries.setData(currentCandles);
+      bindPriceAxisScaleInteraction(container, lwChart, candleSeries);
 
       // Policy & macro events rendered as downward drop-lines into 3-lane bottom strip
 
@@ -5737,10 +5904,56 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const miniCanvas = document.getElementById('mini5yChartCanvas');
       const miniTip = document.getElementById('mini5yHoverTip');
       if (miniBox && miniCanvas) {
-        miniBox.addEventListener('click', openActiveRegionChart);
+        let miniAxisDrag = false, miniDragStartY = 0, miniDragStartZoom = 1.0, miniSuppressClick = false;
+        const isMiniPriceAxis = (clientX) => {
+          const rect = miniCanvas.getBoundingClientRect();
+          const padR = mini5yState.geom?.padR || 48;
+          return (clientX - rect.left) >= (rect.width - padR - 4);
+        };
+        miniBox.addEventListener('click', (ev) => {
+          if (miniSuppressClick || isMiniPriceAxis(ev.clientX)) { miniSuppressClick = false; return; }
+          openActiveRegionChart();
+        });
+        miniCanvas.addEventListener('mousedown', (ev) => {
+          if (ev.button !== 0 || !isMiniPriceAxis(ev.clientX)) return;
+          miniAxisDrag = true;
+          miniSuppressClick = true;
+          miniDragStartY = ev.clientY;
+          miniDragStartZoom = mini5yState.yZoom || 1.0;
+          ev.preventDefault();
+          ev.stopPropagation();
+        });
+        window.addEventListener('mousemove', (ev) => {
+          if (!miniAxisDrag || !mini5yState.candles.length) return;
+          const dy = miniDragStartY - ev.clientY;
+          mini5yState.yZoom = Math.max(0.3, Math.min(4.5, miniDragStartZoom * Math.exp(dy * 0.012)));
+          drawMini5yCanvas(miniCanvas, mini5yState.candles, -1);
+        });
+        window.addEventListener('mouseup', () => { miniAxisDrag = false; });
+        miniCanvas.addEventListener('wheel', (ev) => {
+          if (!isMiniPriceAxis(ev.clientX) || !mini5yState.candles.length) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          const cur = mini5yState.yZoom || 1.0;
+          mini5yState.yZoom = Math.max(0.3, Math.min(4.5, cur * Math.exp(-ev.deltaY * 0.0035)));
+          drawMini5yCanvas(miniCanvas, mini5yState.candles, -1);
+        }, { passive: false });
+        miniCanvas.addEventListener('dblclick', (ev) => {
+          if (!isMiniPriceAxis(ev.clientX) || !mini5yState.candles.length) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          mini5yState.yZoom = 1.0;
+          drawMini5yCanvas(miniCanvas, mini5yState.candles, -1);
+        });
         miniCanvas.addEventListener('mousemove', (ev) => {
           const { candles, geom } = mini5yState;
           if (!candles.length || !geom) return;
+          if (isMiniPriceAxis(ev.clientX)) {
+            miniCanvas.style.cursor = 'ns-resize';
+            if (miniTip) miniTip.classList.add('hidden');
+            return;
+          }
+          miniCanvas.style.cursor = 'pointer';
           const rect = miniCanvas.getBoundingClientRect();
           const mx = ev.clientX - rect.left;
           const idx = Math.max(0, Math.min(candles.length - 1, Math.floor((mx - geom.padL) / geom.stepX)));
@@ -5752,6 +5965,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           }
         });
         miniCanvas.addEventListener('mouseleave', () => {
+          miniCanvas.style.cursor = 'pointer';
           if (mini5yState.candles.length) drawMini5yCanvas(miniCanvas, mini5yState.candles, -1);
           if (miniTip) miniTip.classList.add('hidden');
         });
