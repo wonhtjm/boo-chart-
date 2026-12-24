@@ -6645,6 +6645,31 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         return aptLoadPromise;
       }
 
+      let featuredMolitLoaded = false;
+      async function loadFeaturedAptsMolit() {
+        if (featuredMolitLoaded) return;
+        featuredMolitLoaded = true;
+        try {
+          const res = await fetch('./data/apts/_featured.json', { cache: 'no-store' });
+          if (!res.ok) return;
+          const payload = await res.json();
+          const list = Array.isArray(payload?.complexes) ? payload.complexes : [];
+          let updated = 0;
+          for (const c of list) {
+            if (!c || !c.id || !c.molit || Object.keys(c.molit).length === 0) continue;
+            const prop = state.properties.find((p) => p.id === c.id);
+            if (!prop) continue;
+            const built = buildExternalAptTrades(c.gu || prop.district, c.dong || prop.dong, c.molit);
+            if (!built.hasComplexMolit || !built.trades.length) continue;
+            prop.trades = built.trades;
+            prop.areas = built.areas.map((a) => ({ area: a, pyeong: Math.round(a / 3.3058), liquidity: 3.0 }));
+            prop.hasComplexMolit = true;
+            updated++;
+          }
+          if (updated > 0 && state.showAptsOnMap) renderMapPins();
+        } catch (_) {}
+      }
+
       (() => {
         const btn = document.getElementById('btnToggleShowApts');
         const track = document.getElementById('showAptsTrack');
@@ -7406,6 +7431,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       bindEvents();
       initMap();
       tryLoadDailyBatchDataset();
+      loadFeaturedAptsMolit();
     });
   </script>
 </body>

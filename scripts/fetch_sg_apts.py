@@ -1,69 +1,60 @@
 #!/usr/bin/env python3
 """
-서초구·강남구 개별 아파트(data/apts/서초구.json, 강남구.json) 국토부 실거래가 전용 고속 수집기
-- 기본 최근 36개월(2024-01 ~ 당월): 총 72회 API 호출 (~30초 내 완료)
-- 기존 fetch_molit.py / molit_seoul_live.json은 전혀 건드리지 않음
+富차트 단지별 국토부 실거래가 월봉 OHLC 일괄 백필 스크립트
+- 대상:
+  1) data/apts/{구}.json (예: 서초구.json 166개 + 강남구.json 236개)
+  2) data/apts/_featured.json (기존 내장 서울 25개구 대표 37개 아파트)
+- 기본 기간: 2021-06 ~ 현재월 (이미 molit_seoul_live.json이 수집한 구간과 빈틈없이 일치,
+  2021-05 이전 및 매일 신규 실거래는 GitHub Actions의 fetch_molit.py가 자동 누적)
+- 매칭 규칙: fetch_molit.py와 100% 동일한 단지명 정규화 + 전용면적 버킷(84/59/74/114/2㎡)
+- 사용법:
+    export MOLIT_API_KEY="발급받은_인증키"
+    python3 scripts/fetch_sg_apts.py
+    # 특정 구만 빠르게 테스트: python3 scripts/fetch_sg_apts.py --gus 서초구,강남구 --start 202401
 """
+
+from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import datetime
+import datetime as dt
 import json
 import os
 from pathlib import Path
 import re
-import ssl
+import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-TARGET_GUS = {
-    "서초구": "11650",
-    "강남구": "11680",
+API_URL = "https://apis.data.go.kr/1613000/RTMSDataSvcAptTradeDev/getRTMSDataSvcAptTradeDev"
+
+SEOUL_GU_CODES = {
+    "종로구": "11110", "중구": "11140", "용산구": "11170", "성동구": "11200", "광진구": "11215",
+    "동대문구": "11230", "중랑구": "11260", "성북구": "11290", "강북구": "11305", "도봉구": "11320",
+    "노원구": "11350", "은평구": "11380", "서대문구": "11410", "마포구": "11440", "양천구": "11470",
+    "강서구": "11500", "구로구": "11530", "금천구": "11545", "영등포구": "11560", "동작구": "11590",
+    "관악구": "11620", "서초구": "11650", "강남구": "11680", "송파구": "11710", "강동구": "11740",
 }
-
-APT_SALE_ENDPOINT = "https://apis.data.go.kr/1613000/RTMSDataSvcAptTrade/getRTMSDataSvcAptTrade"
-
-
-def make_ssl_context():
-    for ca in ("/etc/ssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem"):
-        if os.path.exists(ca):
-            return ssl.create_default_context(cafile=ca)
-    return ssl.create_default_context()
-
-
-SSL_CTX = make_ssl_context()
-
-
-def iter_ym(start_ym: str, end_ym: str):
-    y, m = int(start_ym[:4]), int(start_ym[4:6])
-    ey, em = int(end_ym[:4]), int(end_ym[4:6])
-    while (y, m) <= (ey, em):
-        yield f"{y:04d}{m:02d}"
-        m += 1
-        if m > 12:
-            y += 1
-            m = 1
 
 
 def norm_name(s: str) -> str:
     s = (s or "").strip().lower()
-    s = re.sub(r"[\s·\-_()\[\]]+", "", s)
-    s = re.sub(r"아파트$", "", s)
+    s = re.sub(r"\s+", "", s)
+    s = re.sub(r"[()\[\]·.,\-_/]", "", s)
+    s = re.sub(r"(아파트|주상복합)$", "", s)
     return s
 
 
 def norm_name_loose(s: str) -> str:
-    s = norm_name(s)
-    s = re.sub(r"^(한보|gs|현대|삼성|대림|대우|롯데|포스코|신동아|우성|삼익|한신)", "", s)
-    s = re.sub(r"단지$", "", s)
-    return s
+    k = norm_name(s)
+    k = re.sub(r"^(한보|gs|현대|삼성|대림|롯데|포스코|대우|sk|쌍용|두산|한신|신동아|우성|경남|삼익|삼호)", "", k)
+    k = re.sub(r"단지$", "", k)
+    return k
 
 
 def area_bucket_key(area: float) -> str:
-    # 84.5~84.9 -> "84", 59.5~59.9 -> "59", 그 외는 2㎡ 단위 반올림
     if 80.0 <= area <= 88.0:
         return "84"
     if 56.0 <= area <= 63.0:
@@ -75,153 +66,288 @@ def area_bucket_key(area: float) -> str:
     return str(int(round(area / 2.0) * 2))
 
 
-def fetch_month_trades(api_key: str, lawd_cd: str, deal_ymd: str) -> list[dict]:
-    key_param = api_key if "%" in api_key else urllib.parse.quote(api_key, safe="")
-    url = (
-        f"{APT_SALE_ENDPOINT}?serviceKey={key_param}"
-        f"&LAWD_CD={lawd_cd}&DEAL_YMD={deal_ymd}&pageNo=1&numOfRows=9999"
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "BooChart-SG-Apts/1.0"})
-    last_err = None
-    for attempt in range(3):
+def iter_months(start_ym: str, end_ym: str) -> list[str]:
+    sy, sm = int(start_ym[:4]), int(start_ym[4:6])
+    ey, em = int(end_ym[:4]), int(end_ym[4:6])
+    out = []
+    y, m = sy, sm
+    while (y, m) <= (ey, em):
+        out.append(f"{y:04d}{m:02d}")
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return out
+
+
+def fetch_month_raw(api_key: str, lawd_cd: str, deal_ymd: str) -> list[dict]:
+    items = []
+    page = 1
+    while True:
+        params = {
+            "serviceKey": api_key,
+            "LAWD_CD": lawd_cd,
+            "DEAL_YMD": deal_ymd,
+            "pageNo": str(page),
+            "numOfRows": "1000",
+        }
+        qs = urllib.parse.urlencode(params, safe="%")
+        url = f"{API_URL}?{qs}"
+        raw = None
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    raw = resp.read()
+                break
+            except Exception:
+                if attempt == 2:
+                    return items
+                time.sleep(0.5 * (attempt + 1))
+        if not raw:
+            break
         try:
-            with urllib.request.urlopen(req, timeout=15, context=SSL_CTX) as resp:
-                raw = resp.read()
             root = ET.fromstring(raw)
-            code = (root.findtext(".//resultCode") or "").strip()
-            if code not in ("00", "000", ""):
-                msg = (root.findtext(".//resultMsg") or "Unknown API error").strip()
-                raise RuntimeError(f"MOLIT API Error ({code}): {msg}")
-            out = []
-            for item in root.findall(".//item"):
-                if (item.findtext("cdealType") or "").strip():
-                    continue
-                amt_str = (item.findtext("dealAmount") or "").replace(",", "").strip()
-                area_str = (item.findtext("excluUseAr") or "").replace(",", "").strip()
-                cname = (item.findtext("aptNm") or "").strip()
-                day_str = (item.findtext("dealDay") or "15").strip()
-                byr_str = (item.findtext("buildYear") or "0").strip()
-                if not amt_str.isdigit() or not cname:
-                    continue
-                try:
-                    area = float(area_str)
-                except ValueError:
-                    continue
-                val = int(amt_str)
-                if val > 0 and area >= 15.0:
-                    out.append({
-                        "cname": cname,
-                        "price": val,
-                        "area": area,
-                        "day": int(day_str) if day_str.isdigit() else 15,
-                        "yr": int(byr_str) if byr_str.isdigit() else 0,
-                    })
-            return out
-        except Exception as e:
-            last_err = e
-            time.sleep(0.8 * (attempt + 1))
-    raise last_err
+        except ET.ParseError:
+            break
+
+        rc = (root.findtext(".//resultCode") or "").strip()
+        if rc and rc not in ("00", "000"):
+            rm = (root.findtext(".//resultMsg") or "").strip()
+            print(f"  [WARN] {lawd_cd} {deal_ymd} p{page} code={rc} msg={rm}", flush=True)
+            break
+
+        node_items = root.findall(".//item")
+        if not node_items:
+            break
+
+        for it in node_items:
+            cdeal = (it.findtext("cdealType") or "").strip()
+            if cdeal == "O":
+                continue
+            apt_nm = (it.findtext("aptNm") or it.findtext("아파트") or "").strip()
+            dong_nm = (it.findtext("umdNm") or it.findtext("법정동") or "").strip()
+            amt_s = (it.findtext("dealAmount") or it.findtext("거래금액") or "").replace(",", "").strip()
+            area_s = (it.findtext("excluUseAr") or it.findtext("전용면적") or "").strip()
+            day_s = (it.findtext("dealDay") or it.findtext("일") or "15").strip()
+            yr_s = (it.findtext("buildYear") or it.findtext("건축년도") or "0").strip()
+            try:
+                price = int(amt_s)
+                area = float(area_s)
+                day = int(day_s)
+                yr = int(yr_s) if yr_s.isdigit() else 0
+            except ValueError:
+                continue
+            if price <= 0 or area <= 10:
+                continue
+            items.append({
+                "name": apt_nm,
+                "dong": dong_nm,
+                "price": price,
+                "area": area,
+                "day": day,
+                "yr": yr,
+            })
+
+        total_s = (root.findtext(".//totalCount") or "0").strip()
+        total = int(total_s) if total_s.isdigit() else len(node_items)
+        if page * 1000 >= total:
+            break
+        page += 1
+        time.sleep(0.04)
+
+    return items
+
+
+def build_complex_index(complexes: list[dict]) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
+    exact_idx: dict[str, list[dict]] = {}
+    loose_idx: dict[str, list[dict]] = {}
+    for c in complexes:
+        names = [c.get("name", "")] + list(c.get("aliases") or [])
+        for nm in names:
+            k1 = norm_name(nm)
+            k2 = norm_name_loose(nm)
+            if k1:
+                exact_idx.setdefault(k1, [])
+                if c not in exact_idx[k1]:
+                    exact_idx[k1].append(c)
+            if k2 and len(k2) >= 2:
+                loose_idx.setdefault(k2, [])
+                if c not in loose_idx[k2]:
+                    loose_idx[k2].append(c)
+    return exact_idx, loose_idx
+
+
+def apply_items_to_complexes(
+    complexes: list[dict],
+    exact_idx: dict[str, list[dict]],
+    loose_idx: dict[str, list[dict]],
+    ym_dash: str,
+    items: list[dict],
+    require_dong_match: bool = False,
+) -> int:
+    grouped: dict[tuple[int, str], list[tuple[int, int, int]]] = {}
+    obj_by_id = {id(c): c for c in complexes}
+
+    for it in items:
+        k1 = norm_name(it["name"])
+        targets = exact_idx.get(k1)
+        if not targets:
+            k2 = norm_name_loose(it["name"])
+            targets = loose_idx.get(k2)
+        if not targets:
+            continue
+        bkey = area_bucket_key(it["area"])
+        it_dong = (it.get("dong") or "").strip()
+        for t in targets:
+            t_dong = (t.get("dong") or "").strip()
+            if require_dong_match and t_dong and it_dong and t_dong != it_dong:
+                continue
+            grouped.setdefault((id(t), bkey), []).append((it["day"], it["price"], it["yr"]))
+
+    updated = 0
+    for (oid, bkey), rows in grouped.items():
+        rows.sort(key=lambda r: r[0])
+        prices = [r[1] for r in rows]
+        c = obj_by_id[oid]
+        if not c.get("yr") and rows[0][2] > 1960:
+            c["yr"] = rows[0][2]
+        c.setdefault("molit", {}).setdefault(bkey, {})[ym_dash] = [
+            prices[0],
+            max(prices),
+            min(prices),
+            prices[-1],
+            len(prices),
+        ]
+        updated += 1
+    return updated
 
 
 def main():
-    parser = argparse.ArgumentParser(description="서초구·강남구 개별 아파트 국토부 실거래 월봉 수집기")
-    parser.add_argument("--start", default="202401", help="시작년월 YYYYMM (기본: 202401)")
-    parser.add_argument("--end", default="", help="종료년월 YYYYMM (기본: 당월)")
-    parser.add_argument("--apts-dir", default="data/apts")
+    parser = argparse.ArgumentParser(description="富차트 단지별 국토부 실거래가 월봉 OHLC 일괄 백필")
+    parser.add_argument("--start", default="202106", help="시작 연월 YYYYMM (기본: 202106)")
+    parser.add_argument("--end", default=dt.date.today().strftime("%Y%m"), help="종료 연월 YYYYMM (기본: 이번달)")
+    parser.add_argument("--gus", default="ALL", help="대상 구 콤마 구분 (기본: ALL = data/apts/*.json + _featured.json 해당 구 전체)")
+    parser.add_argument("--workers", type=int, default=3, help="동시 요청 수 (기본: 3)")
     args = parser.parse_args()
 
-    api_key = os.environ.get("MOLIT_API_KEY", "").strip()
+    api_key = (os.environ.get("MOLIT_API_KEY") or "").strip()
     if not api_key:
-        raise SystemExit("환경변수 MOLIT_API_KEY가 비어 있습니다.")
+        print("[ERROR] MOLIT_API_KEY 환경변수가 비어 있습니다.", file=sys.stderr)
+        sys.exit(1)
 
-    kst_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
-    end_ym = args.end or kst_now.strftime("%Y%m")
-    yms = list(iter_ym(args.start, end_ym))
-    apts_dir = Path(args.apts_dir)
+    repo_root = Path(__file__).resolve().parent.parent
+    apts_dir = repo_root / "data" / "apts"
+    featured_path = apts_dir / "_featured.json"
+    featured_payload = None
+    featured_by_gu: dict[str, list[dict]] = {}
+    if featured_path.exists():
+        featured_payload = json.loads(featured_path.read_text(encoding="utf-8"))
+        for c in featured_payload.get("complexes") or []:
+            g = c.get("gu")
+            if g:
+                featured_by_gu.setdefault(g, []).append(c)
 
-    print(f"[START] 서초구·강남구 {len(yms)}개월({yms[0]}~{yms[-1]}) 실거래 수집 시작 (총 {len(yms) * len(TARGET_GUS)}회 호출)...")
-    t0 = time.time()
+    if args.gus.strip().upper() == "ALL":
+        target_gus_set = set(featured_by_gu.keys())
+        for f in apts_dir.glob("*.json"):
+            if not f.name.startswith("_") and f.stem in SEOUL_GU_CODES:
+                target_gus_set.add(f.stem)
+        # 서초구/강남구를 먼저 처리하도록 정렬
+        priority = ["서초구", "강남구", "송파구", "강동구", "용산구", "성동구", "마포구"]
+        target_gus = [g for g in priority if g in target_gus_set] + sorted(g for g in target_gus_set if g not in priority)
+    else:
+        target_gus = [g.strip() for g in args.gus.split(",") if g.strip() in SEOUL_GU_CODES]
 
-    raw_by_gu_ym: dict[str, dict[str, list[dict]]] = {gu: {} for gu in TARGET_GUS}
-    tasks = [(gu, code, ym) for gu, code in TARGET_GUS.items() for ym in yms]
-    done = 0
-    total_trades = 0
+    months = iter_months(args.start, args.end)
+    today_str = dt.date.today().strftime("%Y-%m-%d")
+    print(
+        f"[START] 대상 {len(target_gus)}개구 × {len(months)}개월 ({args.start}~{args.end}, "
+        f"총 {len(target_gus) * len(months):,}콜, workers={args.workers})",
+        flush=True,
+    )
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {pool.submit(fetch_month_trades, api_key, code, ym): (gu, ym) for gu, code, ym in tasks}
-        for fut in as_completed(futs):
-            gu, ym = futs[fut]
-            done += 1
-            try:
-                rows = fut.result()
-                raw_by_gu_ym[gu][f"{ym[:4]}-{ym[4:6]}"] = rows
-                total_trades += len(rows)
-            except Exception as e:
-                print(f"[WARN] {gu} {ym} 실패: {e}")
-            if done % 12 == 0 or done == len(tasks):
-                print(f"  진행 {done}/{len(tasks)} ({total_trades:,}건 수집, {time.time() - t0:.1f}s)")
+    for gi, gu in enumerate(target_gus, 1):
+        code = SEOUL_GU_CODES[gu]
+        gu_path = apts_dir / f"{gu}.json"
+        gu_payload = None
+        gu_complexes: list[dict] = []
+        gu_exact, gu_loose = {}, {}
+        if gu_path.exists():
+            gu_payload = json.loads(gu_path.read_text(encoding="utf-8"))
+            gu_complexes = gu_payload.get("complexes") or []
+            gu_exact, gu_loose = build_complex_index(gu_complexes)
 
-    for gu in TARGET_GUS:
-        gu_file = apts_dir / f"{gu}.json"
-        if not gu_file.exists():
-            print(f"[SKIP] {gu_file} 없음")
+        feat_complexes = featured_by_gu.get(gu) or []
+        feat_exact, feat_loose = build_complex_index(feat_complexes) if feat_complexes else ({}, {})
+
+        if not gu_complexes and not feat_complexes:
             continue
-        payload = json.loads(gu_file.read_text(encoding="utf-8"))
-        c_list = payload.get("complexes") or []
 
-        exact_idx: dict[str, list[dict]] = {}
-        loose_idx: dict[str, list[dict]] = {}
-        for c_obj in c_list:
-            c_obj["molit"] = {}
-            ek = norm_name(c_obj.get("name", ""))
-            lk = norm_name_loose(c_obj.get("name", ""))
-            if ek:
-                exact_idx.setdefault(ek, []).append(c_obj)
-            if lk and len(lk) >= 3:
-                loose_idx.setdefault(lk, []).append(c_obj)
+        print(
+            f"\n[{gi}/{len(target_gus)}] {gu}({code}) 수집 시작 "
+            f"(전체단지 {len(gu_complexes)}개, 기존대표 {len(feat_complexes)}개)...",
+            flush=True,
+        )
+        t0 = time.time()
+        gu_updates = 0
+        feat_updates = 0
 
-        matched_trades = 0
-        for ym_dash, rows in sorted(raw_by_gu_ym[gu].items()):
-            grouped: dict[tuple[int, str], list[tuple[int, int, int]]] = {}
-            obj_by_id = {id(c): c for c in c_list}
-            for r in rows:
-                ek = norm_name(r["cname"])
-                targets = exact_idx.get(ek)
-                if not targets:
-                    lk = norm_name_loose(r["cname"])
-                    targets = loose_idx.get(lk)
-                if not targets:
-                    continue
-                akey = area_bucket_key(r["area"])
-                matched_trades += 1
-                for t_obj in targets:
-                    grouped.setdefault((id(t_obj), akey), []).append((r["day"], r["price"], r["yr"]))
+        def _fetch_one(ym: str) -> tuple[str, list[dict]]:
+            res = fetch_month_raw(api_key, code, ym)
+            time.sleep(0.05)
+            return ym, res
 
-            for (oid, akey), items in grouped.items():
-                items.sort(key=lambda x: x[0])
-                prices = [x[1] for x in items]
-                c_obj = obj_by_id[oid]
-                if not c_obj.get("yr") and items[0][2] > 1960:
-                    c_obj["yr"] = items[0][2]
-                c_obj.setdefault("molit", {}).setdefault(akey, {})[ym_dash] = [
-                    prices[0], max(prices), min(prices), prices[-1], len(prices)
-                ]
+        with ThreadPoolExecutor(max_workers=max(1, min(args.workers, 5))) as pool:
+            futs = [pool.submit(_fetch_one, ym) for ym in months]
+            done_cnt = 0
+            for fut in as_completed(futs):
+                ym, items = fut.result()
+                done_cnt += 1
+                ym_dash = f"{ym[:4]}-{ym[4:6]}"
+                if items:
+                    if gu_complexes:
+                        gu_updates += apply_items_to_complexes(
+                            gu_complexes, gu_exact, gu_loose, ym_dash, items, require_dong_match=False
+                        )
+                    if feat_complexes:
+                        feat_updates += apply_items_to_complexes(
+                            feat_complexes, feat_exact, feat_loose, ym_dash, items, require_dong_match=True
+                        )
+                if done_cnt % 24 == 0 or done_cnt == len(months):
+                    print(f"  {gu}: {done_cnt}/{len(months)}개월 완료 ({time.time() - t0:.1f}s)", flush=True)
 
-        matched_complexes = sum(1 for c in c_list if c.get("molit"))
-        payload["generated"] = kst_now.strftime("%Y-%m-%d")
-        payload["updatedAtKst"] = kst_now.strftime("%Y-%m-%d %H:%M KST")
-        gu_file.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        print(f"[DONE] {gu_file}: {matched_complexes}/{len(c_list)}개 단지 실거래 매칭 ({matched_trades:,}건, {gu_file.stat().st_size:,} bytes)")
+        if gu_payload is not None:
+            gu_matched = sum(1 for c in gu_complexes if c.get("molit"))
+            gu_payload["generated"] = today_str
+            gu_path.write_text(json.dumps(gu_payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            print(
+                f"  -> {gu_path.name} 저장: {gu_matched}/{len(gu_complexes)}개 단지 매칭, "
+                f"월봉 {gu_updates:,}건 ({gu_path.stat().st_size:,} bytes)",
+                flush=True,
+            )
 
-        # 주요 확인용 단지 최신 실거래 출력
-        for sample_kw in ("서초힐스", "원펜타스", "네이처힐", "은마", "개포자이"):
-            for c in c_list:
-                if sample_kw in c.get("name", "") and c.get("molit"):
-                    ak = "84" if "84" in c["molit"] else next(iter(c["molit"].keys()))
-                    last_ym = sorted(c["molit"][ak].keys())[-1]
-                    last_c = c["molit"][ak][last_ym][3]
-                    print(f"   예시 · {c['name']} ({ak}㎡, {last_ym}): {last_c/10000:.2f}억")
-                    break
+        if featured_payload is not None and feat_complexes:
+            feat_matched = sum(1 for c in feat_complexes if c.get("molit"))
+            featured_payload["generated"] = today_str
+            featured_path.write_text(
+                json.dumps(featured_payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
+            )
+            print(
+                f"  -> _featured.json ({gu}) 반영: {feat_matched}/{len(feat_complexes)}개 매칭, 월봉 {feat_updates:,}건",
+                flush=True,
+            )
+
+    if featured_payload is not None:
+        all_feat = featured_payload.get("complexes") or []
+        tot_matched = sum(1 for c in all_feat if c.get("molit"))
+        print(
+            f"\n[DONE] 전체 완료! 기존 대표 아파트 {tot_matched}/{len(all_feat)}개 매칭 "
+            f"(_featured.json: {featured_path.stat().st_size:,} bytes)",
+            flush=True,
+        )
+    else:
+        print("\n[DONE] 전체 완료!", flush=True)
 
 
 if __name__ == "__main__":

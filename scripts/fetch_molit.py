@@ -851,48 +851,114 @@ def main():
         f"{len(store['months'])}개월 [{store['months'][0]}~{store['months'][-1]}], "
         f"총 {total_records:,}건, backfillComplete={store['backfillComplete']})"
     )
-    # 추가 API 호출 없이 수집된 apt_sale 원본으로 data/apts/{gu}.json 단지별 월봉 OHLC 갱신 (격리 실행)
+    # 추가 API 호출 없이 수집된 apt_sale 원본으로 data/apts/*.json (구별 단지 + _featured.json 기존 37개 대표단지) 월봉 OHLC 갱신 (격리 실행)
     try:
         apts_dir = out_path.parent / "apts"
         if apts_dir.is_dir():
-            _norm_apt = lambda s: re.sub(r"(\s+|아파트$|단지$)", "", (s or "").strip()).lower()
+            def _norm_apt_exact(s: str) -> str:
+                s = (s or "").strip().lower()
+                s = re.sub(r"\s+", "", s)
+                s = re.sub(r"[()\[\]·.,\-_/]", "", s)
+                s = re.sub(r"(아파트|주상복합)$", "", s)
+                return s
+
+            def _norm_apt_loose(s: str) -> str:
+                k = _norm_apt_exact(s)
+                k = re.sub(r"^(한보|gs|현대|삼성|대림|롯데|포스코|대우|sk|쌍용|두산|한신|신동아|우성|경남|삼익|삼호)", "", k)
+                k = re.sub(r"단지$", "", k)
+                return k
+
+            def _apt_area_bucket(area: float) -> str:
+                if 80.0 <= area <= 88.0:
+                    return "84"
+                if 56.0 <= area <= 63.0:
+                    return "59"
+                if 70.0 <= area <= 77.0:
+                    return "74"
+                if 110.0 <= area <= 119.0:
+                    return "114"
+                return str(int(round(area / 2.0) * 2))
+
+            def _build_idx(c_list: list[dict]):
+                ex_idx, ls_idx = {}, {}
+                for c_obj in c_list:
+                    names = [c_obj.get("name", "")] + list(c_obj.get("aliases") or [])
+                    for nm in names:
+                        k1 = _norm_apt_exact(nm)
+                        k2 = _norm_apt_loose(nm)
+                        if k1:
+                            ex_idx.setdefault(k1, [])
+                            if c_obj not in ex_idx[k1]:
+                                ex_idx[k1].append(c_obj)
+                        if k2 and len(k2) >= 2:
+                            ls_idx.setdefault(k2, [])
+                            if c_obj not in ls_idx[k2]:
+                                ls_idx[k2].append(c_obj)
+                return ex_idx, ls_idx
+
+            def _apply_month_items(c_list: list[dict], ex_idx: dict, ls_idx: dict, ym_d: str, items: list[dict], require_dong: bool) -> int:
+                grouped = {}
+                obj_by_id = {id(c_obj): c_obj for c_obj in c_list}
+                for it in items:
+                    cname = it.get("cname", "")
+                    targets = ex_idx.get(_norm_apt_exact(cname))
+                    if not targets:
+                        targets = ls_idx.get(_norm_apt_loose(cname))
+                    if not targets:
+                        continue
+                    area_val = float(it.get("area") or 84.0)
+                    if area_val <= 10:
+                        continue
+                    area_key = _apt_area_bucket(area_val)
+                    it_dong = (it.get("dong") or "").strip()
+                    for t_obj in targets:
+                        t_dong = (t_obj.get("dong") or "").strip()
+                        if require_dong and t_dong and it_dong and t_dong != it_dong:
+                            continue
+                        grouped.setdefault((id(t_obj), area_key), []).append(
+                            (it.get("day", 15), it.get("raw_price", 0), it.get("built_year", 0))
+                        )
+                cnt = 0
+                for (oid, area_key), rows in grouped.items():
+                    rows = [r for r in rows if r[1] > 0]
+                    if not rows:
+                        continue
+                    rows.sort(key=lambda r: r[0])
+                    prices = [r[1] for r in rows]
+                    c_obj = obj_by_id[oid]
+                    if not c_obj.get("yr") and rows[0][2] > 1960:
+                        c_obj["yr"] = rows[0][2]
+                    c_obj.setdefault("molit", {}).setdefault(area_key, {})[ym_d] = [
+                        prices[0], max(prices), min(prices), prices[-1], len(prices)
+                    ]
+                    cnt += 1
+                return cnt
+
             for gu_file in sorted(apts_dir.glob("*.json")):
-                gu_name = gu_file.stem
                 payload = json.loads(gu_file.read_text(encoding="utf-8"))
                 c_list = payload.get("complexes") or []
-                name_idx = {}
-                for c_obj in c_list:
-                    k = _norm_apt(c_obj.get("name", ""))
-                    if k:
-                        name_idx.setdefault(k, []).append(c_obj)
+                if not c_list:
+                    continue
                 updated_cnt = 0
-                for ym_d, gu_map in raw_apt_all_sale.items():
-                    items = gu_map.get(gu_name) or []
-                    if not items:
-                        continue
-                    grouped = {}
-                    for it in items:
-                        k = _norm_apt(it.get("cname", ""))
-                        targets = name_idx.get(k)
-                        if not targets:
-                            continue
-                        area_key = str(int(round(it.get("area", 84.0) / 5.0) * 5))
-                        for t_obj in targets:
-                            grouped.setdefault((id(t_obj), area_key), []).append((it.get("day", 15), it.get("raw_price", 0), it.get("built_year", 0)))
-                    obj_by_id = {id(c_obj): c_obj for c_obj in c_list}
-                    for (oid, area_key), rows in grouped.items():
-                        rows = [r for r in rows if r[1] > 0]
-                        if not rows:
-                            continue
-                        rows.sort(key=lambda r: r[0])
-                        prices = [r[1] for r in rows]
-                        c_obj = obj_by_id[oid]
-                        if not c_obj.get("yr") and rows[0][2] > 1960:
-                            c_obj["yr"] = rows[0][2]
-                        c_obj.setdefault("molit", {}).setdefault(area_key, {})[ym_d] = [
-                            prices[0], max(prices), min(prices), prices[-1], len(prices)
-                        ]
-                        updated_cnt += 1
+                if gu_file.name == "_featured.json":
+                    by_gu = {}
+                    for c_obj in c_list:
+                        g = c_obj.get("gu")
+                        if g:
+                            by_gu.setdefault(g, []).append(c_obj)
+                    for g_name, g_list in by_gu.items():
+                        ex_idx, ls_idx = _build_idx(g_list)
+                        for ym_d, gu_map in raw_apt_all_sale.items():
+                            items = gu_map.get(g_name) or []
+                            if items:
+                                updated_cnt += _apply_month_items(g_list, ex_idx, ls_idx, ym_d, items, require_dong=True)
+                else:
+                    gu_name = gu_file.stem
+                    ex_idx, ls_idx = _build_idx(c_list)
+                    for ym_d, gu_map in raw_apt_all_sale.items():
+                        items = gu_map.get(gu_name) or []
+                        if items:
+                            updated_cnt += _apply_month_items(c_list, ex_idx, ls_idx, ym_d, items, require_dong=False)
                 if updated_cnt > 0:
                     payload["generated"] = kst_now.strftime("%Y-%m-%d")
                     gu_file.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
