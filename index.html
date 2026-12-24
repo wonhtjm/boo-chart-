@@ -1907,6 +1907,24 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       return c.reconstruction?.formerName ? `${c.name} (${c.reconstruction.formerName})` : c.name;
     }
 
+    function toSupplyPyeong(area) {
+      if (!area || !Number.isFinite(area)) return 33;
+      if (area >= 80 && area <= 88) return 33;
+      if (area >= 56 && area <= 63) return 25;
+      if (area >= 70 && area <= 77) return 30;
+      if (area >= 110 && area <= 119) return 44;
+      return Math.max(10, Math.round((area * 1.30) / 3.3058));
+    }
+
+    function pickDefaultAreaObj(areas) {
+      if (!areas || !areas.length) return null;
+      return (
+        areas.find((a) => a.area >= 80 && a.area <= 88) ||
+        areas.find((a) => a.area >= 76 && a.area <= 92) ||
+        areas[0]
+      );
+    }
+
     function getComplexAreas(c) {
       const map = new Map();
       (c.trades || []).forEach((t) => {
@@ -3753,8 +3771,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       } else {
         const z = map.getZoom();
         const bounds = map.getBounds().pad(0.15);
-        const minHH = z < 12.2 ? 1000 : z < 13.5 ? 500 : 300;
-        const maxPins = z < 12.2 ? 35 : z < 13.5 ? 55 : 80;
+        const minHH = z < 11.8 ? 1000 : z < 12.6 ? 400 : 300;
+        const maxPins = z < 11.8 ? 45 : z < 12.6 ? 70 : 110;
         const baseList = state.selectedGu ? getFilteredProperties(false) : getFilteredProperties(true);
         const inView = [];
         let selProp = null;
@@ -3917,10 +3935,10 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       let aptAreaLabel = '';
       if (aptProp) {
         const areas = getComplexAreas(aptProp);
-        const selAreaObj = areas.find((a) => Math.abs(a.area - state.selectedArea) < 0.15) || areas[0];
+        const selAreaObj = areas.find((a) => Math.abs(a.area - state.selectedArea) < 0.15) || pickDefaultAreaObj(areas);
         if (selAreaObj) {
           state.selectedArea = selAreaObj.area;
-          aptAreaLabel = ` ${selAreaObj.area.toFixed(0)}㎡`;
+          aptAreaLabel = ` ${toSupplyPyeong(selAreaObj.area)}평(${selAreaObj.area.toFixed(0)}㎡)`;
         }
         const qMini = getPropertyQuote(aptProp, state.dealType, selAreaObj);
         baseTrades = (qMini && qMini.areaTrades && qMini.areaTrades.length) ? qMini.areaTrades : baseTrades;
@@ -4933,14 +4951,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       let selAreaObj = { area: 84.0 };
       if (aptProp) {
         const areas = getComplexAreas(aptProp);
-        selAreaObj = areas.find((a) => Math.abs(a.area - state.selectedArea) < 0.15) || areas[0] || { area: 84.0 };
+        selAreaObj = areas.find((a) => Math.abs(a.area - state.selectedArea) < 0.15) || pickDefaultAreaObj(areas) || { area: 84.9 };
         if (selAreaObj) state.selectedArea = selAreaObj.area;
         if (areaWrap) {
           areaWrap.classList.remove('hidden');
           areaWrap.innerHTML = areas.map((a) => {
-            const py = Math.round(a.area / 3.3058);
+            const py = toSupplyPyeong(a.area);
             const active = selAreaObj && Math.abs(a.area - selAreaObj.area) < 0.15;
-            return `<button type="button" data-ir-area="${a.area}" class="px-2 py-0.5 rounded-lg text-[11px] font-bold transition ${active ? 'bg-indigo-600 text-white border border-indigo-400/60' : 'bg-slate-800/85 text-slate-300 border border-slate-700/80 hover:bg-slate-700'}">${a.area.toFixed(1)}㎡ (${py}평)</button>`;
+            return `<button type="button" data-ir-area="${a.area}" class="px-2.5 py-0.5 rounded-lg text-[11px] font-bold transition ${active ? 'bg-indigo-600 text-white border border-indigo-400/60' : 'bg-slate-800/85 text-slate-300 border border-slate-700/80 hover:bg-slate-700'}">${py}평 (${a.area.toFixed(0)}㎡)</button>`;
           }).join('');
           areaWrap.querySelectorAll('[data-ir-area]').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -4958,7 +4976,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const dealLbl = DEAL_META[state.dealType].label;
       const curLbl = state.currency === 'USD' ? 'USD' : 'KRW';
       if (aptProp) {
-        const pyTxt = selAreaObj ? `${selAreaObj.area.toFixed(1)}㎡(${Math.round(selAreaObj.area / 3.3058)}평)` : '84㎡';
+        const pyTxt = selAreaObj ? `${toSupplyPyeong(selAreaObj.area)}평(${selAreaObj.area.toFixed(0)}㎡)` : '33평(84㎡)';
         document.getElementById('irPriceLabel').textContent = `${getDisplayName(aptProp)} · ${pyTxt} ${dealLbl} (${curLbl})`;
       } else {
         document.getElementById('irPriceLabel').textContent = `${dong ? `${gu} ${dong}` : gu} · 국토부 84㎡ ${dealLbl} (${curLbl})`;
@@ -5814,7 +5832,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       state.selectedIndexProp = null;
       state.selectedId = p.id;
       const areas = getComplexAreas(p);
-      const rep = areas.find((a) => a.area >= 80 && a.area <= 90) || areas[0];
+      const rep = pickDefaultAreaObj(areas);
       state.selectedArea = rep ? rep.area : null;
       if (p.district) {
         state.selectedGu = p.district;
@@ -6551,12 +6569,26 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           trades.sort((a, b) => a.date.localeCompare(b.date));
           return { trades, hasComplexMolit: true, areas: areaSet.sort((a, b) => a - b) };
         }
-        // Fallback until daily MOLIT Actions populates complex-level OHLC: use real dong/gu MOLIT live series
+        // Fallback until daily MOLIT Actions populates complex-level OHLC: provide selectable 25평/33평/44평 from real dong/gu 84㎡ MOLIT series
         const idxProp = buildRegionalIndexProperty('dong', gu, dong);
+        const baseTrades = (idxProp && idxProp.trades) ? idxProp.trades : [];
+        const bands = [59.9, 84.9, 114.8];
+        const multiTrades = [];
+        for (const t of baseTrades) {
+          for (const a of bands) {
+            const ratio = a / 84.9;
+            multiTrades.push({
+              date: t.date,
+              area: a,
+              floor: t.floor || 10,
+              price: Math.round((t.price || 0) * ratio),
+            });
+          }
+        }
         return {
-          trades: (idxProp && idxProp.trades) ? idxProp.trades : [],
+          trades: multiTrades,
           hasComplexMolit: false,
-          areas: [84.9],
+          areas: bands,
         };
       }
 
