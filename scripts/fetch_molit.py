@@ -183,13 +183,24 @@ def fetch_sale_items(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -
             or ""
         ).strip()
         jibun = (item.findtext("jibun") or "").strip()
+        day_str = (item.findtext("dealDay") or "15").strip()
+        byr_str = (item.findtext("buildYear") or "0").strip()
         if amt_str.isdigit():
             val = int(amt_str)
             if val > 0 and area >= 12.0:
                 norm84 = int(round(val * (84.0 / area)))
                 area_bucket = int(round(area / 3.0) * 3)
                 ukey = f"{dong}|{_norm_complex_name(cname, jibun)}|{area_bucket}"
-                items.append({"price": norm84, "area": area, "dong": dong, "ukey": ukey})
+                items.append({
+                    "price": norm84,
+                    "raw_price": val,
+                    "area": area,
+                    "dong": dong,
+                    "cname": cname,
+                    "day": int(day_str) if day_str.isdigit() else 15,
+                    "built_year": int(byr_str) if byr_str.isdigit() else 0,
+                    "ukey": ukey,
+                })
     return items
 
 
@@ -733,6 +744,7 @@ def main():
     raw_buf: dict[str, dict[str, dict[str, list[dict]]]] = {
         k: {} for k in (APT_SERIES_KEYS + SMOOTH_SERIES_KEYS)
     }
+    raw_apt_all_sale: dict[str, dict[str, list[dict]]] = {}
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         for ym in ordered_yms:
@@ -757,6 +769,7 @@ def main():
                         print(f"[WARN] {ym_dash} {gu} {ep_name}: {data}")
                     continue
                 if ep_name == "apt_sale":
+                    raw_apt_all_sale.setdefault(ym_dash, {})[gu] = data
                     raw_buf["apt_sale"].setdefault(ym_dash, {})[gu] = _pick_items(data, prefer_apt_band=True)
                     raw_buf["apt84_sale"].setdefault(ym_dash, {})[gu] = _pick_items(data, prefer_apt_band=False, strict_84=True)
                     ym_records += len(data)
@@ -838,6 +851,54 @@ def main():
         f"{len(store['months'])}개월 [{store['months'][0]}~{store['months'][-1]}], "
         f"총 {total_records:,}건, backfillComplete={store['backfillComplete']})"
     )
+    # 추가 API 호출 없이 수집된 apt_sale 원본으로 data/apts/{gu}.json 단지별 월봉 OHLC 갱신 (격리 실행)
+    try:
+        apts_dir = out_path.parent / "apts"
+        if apts_dir.is_dir():
+            _norm_apt = lambda s: re.sub(r"(\s+|아파트$|단지$)", "", (s or "").strip()).lower()
+            for gu_file in sorted(apts_dir.glob("*.json")):
+                gu_name = gu_file.stem
+                payload = json.loads(gu_file.read_text(encoding="utf-8"))
+                c_list = payload.get("complexes") or []
+                name_idx = {}
+                for c_obj in c_list:
+                    k = _norm_apt(c_obj.get("name", ""))
+                    if k:
+                        name_idx.setdefault(k, []).append(c_obj)
+                updated_cnt = 0
+                for ym_d, gu_map in raw_apt_all_sale.items():
+                    items = gu_map.get(gu_name) or []
+                    if not items:
+                        continue
+                    grouped = {}
+                    for it in items:
+                        k = _norm_apt(it.get("cname", ""))
+                        targets = name_idx.get(k)
+                        if not targets:
+                            continue
+                        area_key = str(int(round(it.get("area", 84.0) / 5.0) * 5))
+                        for t_obj in targets:
+                            grouped.setdefault((id(t_obj), area_key), []).append((it.get("day", 15), it.get("raw_price", 0), it.get("built_year", 0)))
+                    obj_by_id = {id(c_obj): c_obj for c_obj in c_list}
+                    for (oid, area_key), rows in grouped.items():
+                        rows = [r for r in rows if r[1] > 0]
+                        if not rows:
+                            continue
+                        rows.sort(key=lambda r: r[0])
+                        prices = [r[1] for r in rows]
+                        c_obj = obj_by_id[oid]
+                        if not c_obj.get("yr") and rows[0][2] > 1960:
+                            c_obj["yr"] = rows[0][2]
+                        c_obj.setdefault("molit", {}).setdefault(area_key, {})[ym_d] = [
+                            prices[0], max(prices), min(prices), prices[-1], len(prices)
+                        ]
+                        updated_cnt += 1
+                if updated_cnt > 0:
+                    payload["generated"] = kst_now.strftime("%Y-%m-%d")
+                    gu_file.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                    print(f"[APTS] {gu_file.name} 단지 월봉 {updated_cnt:,}건 갱신 완료")
+    except Exception as e:
+        print(f"[WARN] 단지별 월봉 파일 갱신 생략: {e}")
 
 
 if __name__ == "__main__":
