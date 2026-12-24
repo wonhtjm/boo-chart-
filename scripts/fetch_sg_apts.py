@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-API_URL = "https://apis.data.go.kr/1613000/RTMSDataSvcAptTradeDev/getRTMSDataSvcAptTradeDev"
+API_URL = "https://apis.data.go.kr/1613000/RTMSDataSvcAptTrade/getRTMSDataSvcAptTrade"
 
 SEOUL_GU_CODES = {
     "종로구": "11110", "중구": "11140", "용산구": "11170", "성동구": "11200", "광진구": "11215",
@@ -80,81 +80,74 @@ def iter_months(start_ym: str, end_ym: str) -> list[str]:
     return out
 
 
-def fetch_month_raw(api_key: str, lawd_cd: str, deal_ymd: str) -> list[dict]:
+def fetch_month_raw(api_key: str, lawd_cd: str, deal_ymd: str, raise_on_error: bool = False) -> list[dict]:
     items = []
-    page = 1
-    while True:
-        params = {
-            "serviceKey": api_key,
-            "LAWD_CD": lawd_cd,
-            "DEAL_YMD": deal_ymd,
-            "pageNo": str(page),
-            "numOfRows": "1000",
-        }
-        qs = urllib.parse.urlencode(params, safe="%")
-        url = f"{API_URL}?{qs}"
-        raw = None
-        for attempt in range(3):
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    raw = resp.read()
-                break
-            except Exception:
-                if attempt == 2:
-                    return items
-                time.sleep(0.5 * (attempt + 1))
-        if not raw:
-            break
+    key_param = api_key if "%" in api_key else urllib.parse.quote(api_key, safe="")
+    url = (
+        f"{API_URL}?serviceKey={key_param}"
+        f"&LAWD_CD={lawd_cd}&DEAL_YMD={deal_ymd}&pageNo=1&numOfRows=9999"
+    )
+    raw = None
+    last_err = None
+    for attempt in range(3):
         try:
-            root = ET.fromstring(raw)
-        except ET.ParseError:
+            req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/4.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read()
             break
+        except Exception as e:
+            last_err = e
+            if attempt == 2:
+                if raise_on_error:
+                    raise RuntimeError(f"HTTP/네트워크 오류 ({lawd_cd} {deal_ymd}): {e}") from e
+                print(f"  [WARN] {lawd_cd} {deal_ymd} 요청 실패: {e}", flush=True)
+                return items
+            time.sleep(0.6 * (attempt + 1))
+    if not raw:
+        return items
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        if raise_on_error:
+            raise RuntimeError(f"XML 파싱 실패 ({lawd_cd} {deal_ymd}): {raw[:200]!r}") from e
+        return items
 
-        rc = (root.findtext(".//resultCode") or "").strip()
-        if rc and rc not in ("00", "000"):
-            rm = (root.findtext(".//resultMsg") or "").strip()
-            print(f"  [WARN] {lawd_cd} {deal_ymd} p{page} code={rc} msg={rm}", flush=True)
-            break
+    rc = (root.findtext(".//resultCode") or "").strip()
+    if rc and rc not in ("00", "000"):
+        rm = (root.findtext(".//resultMsg") or "").strip()
+        if raise_on_error:
+            raise RuntimeError(f"MOLIT API 오류 code={rc} msg={rm}")
+        print(f"  [WARN] {lawd_cd} {deal_ymd} code={rc} msg={rm}", flush=True)
+        return items
 
-        node_items = root.findall(".//item")
-        if not node_items:
-            break
-
-        for it in node_items:
-            cdeal = (it.findtext("cdealType") or "").strip()
-            if cdeal == "O":
-                continue
-            apt_nm = (it.findtext("aptNm") or it.findtext("아파트") or "").strip()
-            dong_nm = (it.findtext("umdNm") or it.findtext("법정동") or "").strip()
-            amt_s = (it.findtext("dealAmount") or it.findtext("거래금액") or "").replace(",", "").strip()
-            area_s = (it.findtext("excluUseAr") or it.findtext("전용면적") or "").strip()
-            day_s = (it.findtext("dealDay") or it.findtext("일") or "15").strip()
-            yr_s = (it.findtext("buildYear") or it.findtext("건축년도") or "0").strip()
-            try:
-                price = int(amt_s)
-                area = float(area_s)
-                day = int(day_s)
-                yr = int(yr_s) if yr_s.isdigit() else 0
-            except ValueError:
-                continue
-            if price <= 0 or area <= 10:
-                continue
-            items.append({
-                "name": apt_nm,
-                "dong": dong_nm,
-                "price": price,
-                "area": area,
-                "day": day,
-                "yr": yr,
-            })
-
-        total_s = (root.findtext(".//totalCount") or "0").strip()
-        total = int(total_s) if total_s.isdigit() else len(node_items)
-        if page * 1000 >= total:
-            break
-        page += 1
-        time.sleep(0.04)
+    node_items = root.findall(".//item")
+    for it in node_items:
+        cdeal = (it.findtext("cdealType") or "").strip()
+        if cdeal:
+            continue
+        apt_nm = (it.findtext("aptNm") or it.findtext("아파트") or "").strip()
+        dong_nm = (it.findtext("umdNm") or it.findtext("법정동") or "").strip()
+        amt_s = (it.findtext("dealAmount") or it.findtext("거래금액") or "").replace(",", "").strip()
+        area_s = (it.findtext("excluUseAr") or it.findtext("전용면적") or "").replace(",", "").strip()
+        day_s = (it.findtext("dealDay") or it.findtext("일") or "15").strip()
+        yr_s = (it.findtext("buildYear") or it.findtext("건축년도") or "0").strip()
+        try:
+            price = int(amt_s)
+            area = float(area_s)
+            day = int(day_s) if day_s.isdigit() else 15
+            yr = int(yr_s) if yr_s.isdigit() else 0
+        except ValueError:
+            continue
+        if price <= 0 or area <= 10:
+            continue
+        items.append({
+            "name": apt_nm,
+            "dong": dong_nm,
+            "price": price,
+            "area": area,
+            "day": day,
+            "yr": yr,
+        })
 
     return items
 
@@ -261,6 +254,18 @@ def main():
 
     months = iter_months(args.start, args.end)
     today_str = dt.date.today().strftime("%Y-%m-%d")
+    # 1회 사전 점검: 인증키·엔드포인트 오류 시 0건으로 덮어쓰지 않고 즉시 중단
+    probe_ym = months[-2] if len(months) >= 2 else months[-1]
+    print(f"[PREFLIGHT] 서초구(11650) {probe_ym} API 응답 점검 중...", flush=True)
+    try:
+        probe_items = fetch_month_raw(api_key, "11650", probe_ym, raise_on_error=True)
+    except Exception as e:
+        print(f"[ERROR] 사전 점검 실패 → 파일을 수정하지 않고 종료합니다: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not probe_items:
+        print(f"[ERROR] 사전 점검 결과 0건 ({probe_ym}) → 인증키나 엔드포인트를 확인해 주세요.", file=sys.stderr)
+        sys.exit(1)
+    print(f"[PREFLIGHT OK] 서초구 {probe_ym} 실거래 {len(probe_items):,}건 확인 완료!", flush=True)
     print(
         f"[START] 대상 {len(target_gus)}개구 × {len(months)}개월 ({args.start}~{args.end}, "
         f"총 {len(target_gus) * len(months):,}콜, workers={args.workers})",
