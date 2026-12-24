@@ -352,7 +352,8 @@
         right: 8px !important;
         z-index: 25 !important;
       }
-      #btnToggleAllDongs {
+      #btnToggleAllDongs,
+      #btnToggleShowApts {
         padding: 6px 10px !important;
         font-size: 11px !important;
         border-radius: 999px !important;
@@ -717,7 +718,8 @@
     .deal-btn.active-wolse { background: rgba(20, 184, 166, 0.22); color: #5eead4; border: 1px solid rgba(20, 184, 166, 0.45); }
 
     /* Apple iOS Spring Toggle Switch (supports smooth drag + tap with continuous color sweep) */
-    #btnToggleAllDongs {
+    #btnToggleAllDongs,
+    #btnToggleShowApts {
       touch-action: none;
       user-select: none;
       -webkit-user-select: none;
@@ -777,10 +779,12 @@
     .apple-switch-track.is-dragging .apple-switch-fill {
       transition: transform 0.07s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.10s linear;
     }
-    #btnToggleAllDongs:active .apple-switch-track:not(.is-dragging) .apple-switch-knob {
+    #btnToggleAllDongs:active .apple-switch-track:not(.is-dragging) .apple-switch-knob,
+    #btnToggleShowApts:active .apple-switch-track:not(.is-dragging) .apple-switch-knob {
       width: 21px;
     }
-    #btnToggleAllDongs:active .apple-switch-track.is-on:not(.is-dragging) .apple-switch-knob {
+    #btnToggleAllDongs:active .apple-switch-track.is-on:not(.is-dragging) .apple-switch-knob,
+    #btnToggleShowApts:active .apple-switch-track.is-on:not(.is-dragging) .apple-switch-knob {
       transform: translate3d(13px, 0, 0);
     }
 
@@ -1152,6 +1156,15 @@
 
   <!-- Floating Top-Right Action Controls -->
   <div id="topRightControls" class="fixed top-3 right-3 z-20 flex items-center gap-2">
+    <button id="btnToggleShowApts" type="button" aria-pressed="false"
+      class="glass-panel px-3 py-2 rounded-xl text-xs font-bold text-slate-200 hover:text-white hover:border-indigo-400/70 transition flex items-center gap-2 cursor-pointer select-none"
+      title="OFF: 히트맵만 보기 · ON: 300세대 이상 아파트도 함께 보기">
+      <span id="showAptsLabel">히트맵만 보기</span>
+      <span id="showAptsTrack" class="apple-switch-track">
+        <span class="apple-switch-fill"></span>
+        <span id="showAptsKnob" class="apple-switch-knob"></span>
+      </span>
+    </button>
     <button id="btnToggleAllDongs" type="button" aria-pressed="false"
       class="glass-panel px-3 py-2 rounded-xl text-xs font-bold text-slate-200 hover:text-white hover:border-indigo-400/70 transition flex items-center gap-2 cursor-pointer select-none"
       title="줌하지 않고 서울 전역 427개 행정동 히트맵을 바로 표시합니다">
@@ -2192,6 +2205,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       selectedGu: null,         // null = Clean Seoul 25-gu heatmap ONLY (ZERO pins)
       selectedDong: null,
       showAllDongs: false,
+      showAptsOnMap: false,
       regionChartExpanded: false,
       regionChartFull: false,
       inlineRange: '5Y',       // null = All dongs in selectedGu
@@ -2849,6 +2863,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       map.on('zoomanim', (ev) => updateZoomCrossfade(false, ev.zoom));
       map.on('zoom', () => scheduleCrossfade(null));
       map.on('zoomend', () => updateZoomCrossfade(true));
+      map.on('moveend', () => { if (state.showAptsOnMap) renderMapPins(); });
       // Persistent zoomDongLabelPane fades via GPU opacity — no destructive marker rebuild on moveend
 
       // Decode embedded 2026 official Seoul 25-gu + 427-dong + real OSM Han River waterbody
@@ -3726,11 +3741,34 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     function renderMapPins() {
       if (!map || !pinLayer) return;
       pinLayer.clearLayers();
-      if (!state.selectedDong && !state.selectedId) return; // Clean Seoul 25-gu & District dong heatmaps (pins appear on dong drilldown!)
+      if (!state.showAptsOnMap) {
+        if (!state.selectedId || state.selectedIndexProp) return;
+      }
 
-      const list = state.selectedGu
-        ? getFilteredProperties(false)
-        : state.properties.filter((p) => p.id === state.selectedId);
+      let list;
+      if (!state.showAptsOnMap) {
+        list = state.properties.filter((p) => p.id === state.selectedId);
+      } else {
+        const z = map.getZoom();
+        const bounds = map.getBounds().pad(0.15);
+        const minHH = z < 12.2 ? 1000 : z < 13.5 ? 500 : 300;
+        const maxPins = z < 12.2 ? 35 : z < 13.5 ? 55 : 80;
+        const baseList = state.selectedGu ? getFilteredProperties(false) : getFilteredProperties(true);
+        const inView = [];
+        let selProp = null;
+        for (const p of baseList) {
+          const geo = COMPLEX_GEO_DATA[p.id];
+          if (!geo || !geo.lat || !geo.lng) continue;
+          if (p.id === state.selectedId) { selProp = p; continue; }
+          if ((p.households || 0) < 300) continue;
+          if (!bounds.contains([geo.lat, geo.lng])) continue;
+          if ((p.households || 0) < minHH && !p.major) continue;
+          inView.push(p);
+        }
+        inView.sort((a, b) => (b.households || 0) - (a.households || 0));
+        list = inView.slice(0, maxPins);
+        if (selProp) list.unshift(selProp);
+      }
 
       for (const p of list) {
         const geo = COMPLEX_GEO_DATA[p.id];
@@ -6474,6 +6512,26 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         }
       });
       document.getElementById('btnScanViewportInBar').addEventListener('click', scanViewportBuildings);
+      (() => {
+        const btn = document.getElementById('btnToggleShowApts');
+        const track = document.getElementById('showAptsTrack');
+        const lbl = document.getElementById('showAptsLabel');
+        if (!btn || !track) return;
+        const applyShowAptsState = (nextOn) => {
+          state.showAptsOnMap = Boolean(nextOn);
+          btn.setAttribute('aria-pressed', String(state.showAptsOnMap));
+          btn.classList.toggle('border-emerald-400/70', state.showAptsOnMap);
+          btn.classList.toggle('text-white', state.showAptsOnMap);
+          track.classList.toggle('is-on', state.showAptsOnMap);
+          if (lbl) lbl.textContent = state.showAptsOnMap ? '아파트도 보기' : '히트맵만 보기';
+          renderMapPins();
+        };
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          applyShowAptsState(!state.showAptsOnMap);
+        });
+      })();
+
       (() => {
         const btn = document.getElementById('btnToggleAllDongs');
         const track = document.getElementById('allDongsTrack');
