@@ -1155,27 +1155,29 @@
   </div>
 
   <!-- Floating Top-Right Action Controls -->
-  <div id="topRightControls" class="fixed top-3 right-3 z-20 flex items-center gap-2">
+  <div id="topRightControls" class="fixed top-3 right-3 z-30 flex flex-col items-end gap-1.5">
+    <div class="flex items-center gap-1.5">
+      <button id="btnToggleAllDongs" type="button" aria-pressed="false"
+        class="glass-panel px-3 py-2 rounded-xl text-xs font-bold text-slate-200 hover:text-white hover:border-indigo-400/70 transition flex items-center gap-2 cursor-pointer select-none"
+        title="줌하지 않고 서울 전역 427개 행정동 히트맵을 바로 표시합니다">
+        <span>모든 동 보기</span>
+        <span id="allDongsTrack" class="apple-switch-track">
+          <span class="apple-switch-fill"></span>
+          <span id="allDongsKnob" class="apple-switch-knob"></span>
+        </span>
+      </button>
+      <button id="btnCapturePng" class="hidden sm:flex glass-panel px-3 py-2 rounded-xl text-xs font-bold text-indigo-200 hover:text-white hover:border-indigo-400/70 transition items-center gap-1.5" title="현재 히트맵을 워터마크 포함 PNG 이미지로 저장">
+        <span>📸 히트맵 저장</span>
+      </button>
+    </div>
     <button id="btnToggleShowApts" type="button" aria-pressed="false"
       class="glass-panel px-3 py-2 rounded-xl text-xs font-bold text-slate-200 hover:text-white hover:border-indigo-400/70 transition flex items-center gap-2 cursor-pointer select-none"
-      title="OFF: 히트맵만 보기 · ON: 300세대 이상 아파트도 함께 보기">
+      title="OFF: 히트맵만 보기 · ON: 서초·강남 300세대+ 아파트도 함께 보기">
       <span id="showAptsLabel">히트맵만 보기</span>
       <span id="showAptsTrack" class="apple-switch-track">
         <span class="apple-switch-fill"></span>
         <span id="showAptsKnob" class="apple-switch-knob"></span>
       </span>
-    </button>
-    <button id="btnToggleAllDongs" type="button" aria-pressed="false"
-      class="glass-panel px-3 py-2 rounded-xl text-xs font-bold text-slate-200 hover:text-white hover:border-indigo-400/70 transition flex items-center gap-2 cursor-pointer select-none"
-      title="줌하지 않고 서울 전역 427개 행정동 히트맵을 바로 표시합니다">
-      <span>모든 동 보기</span>
-      <span id="allDongsTrack" class="apple-switch-track">
-        <span class="apple-switch-fill"></span>
-        <span id="allDongsKnob" class="apple-switch-knob"></span>
-      </span>
-    </button>
-    <button id="btnCapturePng" class="hidden sm:flex glass-panel px-3 py-2 rounded-xl text-xs font-bold text-indigo-200 hover:text-white hover:border-indigo-400/70 transition items-center gap-1.5" title="현재 히트맵을 워터마크 포함 PNG 이미지로 저장">
-      <span>📸 히트맵 저장</span>
     </button>
   </div>
 
@@ -4966,7 +4968,13 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       pctEl.textContent = (q.pct === null || !Number.isFinite(q.pct)) ? '자료없음' : `${q.sign}${q.pct.toFixed(2)}%`;
       pctEl.className = `text-[11px] font-extrabold tabular-nums ${q.pct >= 0 ? 'text-rose-400' : 'text-blue-400'}`;
       if (aptProp) {
-        document.getElementById('irPriceSub').textContent = `${aptProp.district} ${aptProp.dong} · ${aptProp.builtYear}년 준공 · ${(aptProp.households || 0).toLocaleString('ko-KR')}세대`;
+        if (aptProp.isExternalApt) {
+          const yrTxt = aptProp.builtYear ? `${aptProp.builtYear}년 준공 · ` : '';
+          const srcTxt = aptProp.hasComplexMolit ? '국토부 단지 실거래' : `${aptProp.dong} 실거래 연동`;
+          document.getElementById('irPriceSub').textContent = `${aptProp.district} ${aptProp.dong} · ${yrTxt}${srcTxt}`;
+        } else {
+          document.getElementById('irPriceSub').textContent = `${aptProp.district} ${aptProp.dong} · ${aptProp.builtYear}년 준공 · ${(aptProp.households || 0).toLocaleString('ko-KR')}세대`;
+        }
       } else {
         document.getElementById('irPriceSub').textContent = `기준 ${TIMELAPSE_MONTHS[state.timelapseIdx]} · ${state.currency === 'USD' ? '월말환율 환산' : '국토부 실거래'}`;
       }
@@ -6512,6 +6520,99 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         }
       });
       document.getElementById('btnScanViewportInBar').addEventListener('click', scanViewportBuildings);
+      const EXTERNAL_APT_GUS = ['서초구', '강남구'];
+      const loadedAptGus = new Set();
+      let aptLoadPromise = null;
+
+      function buildExternalAptTrades(gu, dong, molitMap) {
+        const trades = [];
+        const areaSet = [];
+        if (molitMap && typeof molitMap === 'object' && Object.keys(molitMap).length > 0) {
+          for (const [areaKey, ymMap] of Object.entries(molitMap)) {
+            const areaNum = parseFloat(areaKey) || 84.0;
+            if (!ymMap || typeof ymMap !== 'object') continue;
+            let countYm = 0;
+            for (const [ym, rec] of Object.entries(ymMap)) {
+              if (!Array.isArray(rec) || rec.length < 4) continue;
+              const [o, h, l, c] = rec;
+              if (!(c > 0)) continue;
+              trades.push(
+                { date: `${ym}-05`, area: areaNum, floor: 8, price: o || c },
+                { date: `${ym}-12`, area: areaNum, floor: 15, price: h || c },
+                { date: `${ym}-19`, area: areaNum, floor: 5, price: l || c },
+                { date: `${ym}-26`, area: areaNum, floor: 12, price: c }
+              );
+              countYm++;
+            }
+            if (countYm > 0) areaSet.push(areaNum);
+          }
+        }
+        if (trades.length > 0) {
+          trades.sort((a, b) => a.date.localeCompare(b.date));
+          return { trades, hasComplexMolit: true, areas: areaSet.sort((a, b) => a - b) };
+        }
+        // Fallback until daily MOLIT Actions populates complex-level OHLC: use real dong/gu MOLIT live series
+        const idxProp = buildRegionalIndexProperty('dong', gu, dong);
+        return {
+          trades: (idxProp && idxProp.trades) ? idxProp.trades : [],
+          hasComplexMolit: false,
+          areas: [84.9],
+        };
+      }
+
+      async function ensureExternalAptsLoaded() {
+        if (loadedAptGus.size >= EXTERNAL_APT_GUS.length) return;
+        if (aptLoadPromise) return aptLoadPromise;
+        aptLoadPromise = (async () => {
+          const existingIds = new Set(state.properties.map((x) => x.id));
+          let added = 0;
+          await Promise.all(EXTERNAL_APT_GUS.map(async (gu) => {
+            if (loadedAptGus.has(gu)) return;
+            try {
+              const res = await fetch(`./data/apts/${encodeURIComponent(gu)}.json`, { cache: 'no-store' });
+              if (!res.ok) return;
+              const payload = await res.json();
+              const list = Array.isArray(payload?.complexes) ? payload.complexes : [];
+              for (const c of list) {
+                if (!c || !c.id || existingIds.has(c.id)) continue;
+                existingIds.add(c.id);
+                const built = buildExternalAptTrades(gu, c.dong || '', c.molit);
+                const areas = built.areas.map((a) => ({ area: a, pyeong: Math.round(a / 3.3058), liquidity: 3.0 }));
+                state.properties.push({
+                  id: c.id,
+                  propertyType: 'apt',
+                  region: 'seoul',
+                  major: Boolean(c.major),
+                  isExternalApt: true,
+                  hasComplexMolit: built.hasComplexMolit,
+                  name: c.name,
+                  district: gu,
+                  dong: c.dong || '',
+                  builtYear: c.yr || 0,
+                  households: c.hh || 450,
+                  maxFloor: 25,
+                  seed: 100,
+                  jeonseRatio: DISTRICT_JEONSE_RATIO[gu] || 0.52,
+                  areas,
+                  trades: built.trades,
+                });
+                COMPLEX_GEO_DATA[c.id] = {
+                  lat: c.lat,
+                  lng: c.lng,
+                  roadAddr: `서울특별시 ${gu} ${c.dong || ''}`.trim(),
+                  jibun: c.dong || gu,
+                  siteMeters: 90,
+                };
+                added++;
+              }
+              loadedAptGus.add(gu);
+            } catch (_) {}
+          }));
+          if (added > 0 && state.showAptsOnMap) renderMapPins();
+        })().finally(() => { aptLoadPromise = null; });
+        return aptLoadPromise;
+      }
+
       (() => {
         const btn = document.getElementById('btnToggleShowApts');
         const track = document.getElementById('showAptsTrack');
@@ -6524,12 +6625,20 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           btn.classList.toggle('text-white', state.showAptsOnMap);
           track.classList.toggle('is-on', state.showAptsOnMap);
           if (lbl) lbl.textContent = state.showAptsOnMap ? '아파트도 보기' : '히트맵만 보기';
-          renderMapPins();
+          if (state.showAptsOnMap) {
+            ensureExternalAptsLoaded().then(() => renderMapPins());
+          } else {
+            renderMapPins();
+          }
         };
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           applyShowAptsState(!state.showAptsOnMap);
         });
+        // Also lazy-load Seocho/Gangnam complexes when user focuses search input so 원펜타스/트리니원/서초힐스 are searchable right away
+        document.getElementById('globalSearchInput')?.addEventListener('focus', () => {
+          ensureExternalAptsLoaded();
+        }, { once: true });
       })();
 
       (() => {
