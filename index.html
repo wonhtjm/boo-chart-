@@ -240,10 +240,13 @@
       display: none !important;
     }
     #dongDrilldownBar.region-expanded.region-fullscreen {
-      width: calc(100vw - 44px);
-      max-width: calc(100vw - 44px);
+      width: calc(100vw - 52px);
+      max-width: calc(100vw - 52px);
       height: 100%;
       padding: 8px 10px !important;
+    }
+    #dongDrilldownBar.region-expanded.region-fullscreen #btnChartEdgeCloseBar {
+      left: calc(100% + 6px);
     }
     #dongDrilldownBar.region-expanded.region-fullscreen #inlineRegionDetail {
       gap: 6px !important;
@@ -263,9 +266,19 @@
     }
     #btnChartEdgeCloseBar {
       cursor: ew-resize;
-      touch-action: none;
+      touch-action: none !important;
       user-select: none;
       -webkit-user-select: none;
+    }
+    #btnChartEdgeCloseBar::before {
+      content: '';
+      position: absolute;
+      inset: -8px -10px;
+      border-radius: 999px;
+    }
+    #btnChartEdgeCloseBar.is-dragging {
+      border-color: rgba(129, 140, 248, 0.95) !important;
+      box-shadow: 0 12px 34px rgba(99, 91, 255, 0.55) !important;
     }
     #inlineDetailFoldWrap.open {
       flex: 1 1 auto;
@@ -6177,7 +6190,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         const row2 = document.getElementById('row2Card');
         if (!edgeBar || !chartBar) return;
 
-        let dragging = false, didDrag = false, miniDrag = false, startX = 0, startW = 0, lastW = 0, suppressClick = false, rafId = 0;
+        let dragging = false, didDrag = false, miniDrag = false, activePointerId = null;
+        let startX = 0, lastX = 0, startW = 0, lastW = 0, suppressClick = false, rafId = 0;
         const liveResizeChart = () => {
           rafId = 0;
           if (!inlineLwChart) return;
@@ -6188,57 +6202,66 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           }
         };
 
-        edgeBar.addEventListener('pointerdown', (e) => {
-          if (e.button && e.button !== 0) return;
-          if (!state.selectedGu) return;
-          dragging = true;
-          didDrag = false;
-          miniDrag = !state.regionChartExpanded;
-          startX = e.clientX;
-          startW = chartBar.getBoundingClientRect().width;
-          lastW = startW;
-        });
-
-        edgeBar.addEventListener('pointermove', (e) => {
+        const onWindowPointerMove = (e) => {
           if (!dragging) return;
-          const dx = e.clientX - startX;
+          if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+          e.preventDefault();
+          lastX = e.clientX;
+          const dx = lastX - startX;
           if (!didDrag) {
-            if (Math.abs(dx) < 8) return;
+            if (Math.abs(dx) < 4) return;
             didDrag = true;
+            edgeBar.classList.add('is-dragging');
             chartBar.classList.add('is-resizing');
             if (!miniDrag && row2) row2.classList.add('is-resizing');
-            try { edgeBar.setPointerCapture(e.pointerId); } catch (_) {}
+            document.body.style.cursor = 'ew-resize';
+            document.body.style.userSelect = 'none';
           }
           if (miniDrag) {
-            // Live swipe feedback on mini chart (left = hide, right = open big chart)
-            const shiftX = Math.max(-72, Math.min(56, dx * 0.55));
+            const shiftX = Math.max(-72, Math.min(56, dx * 0.6));
             chartBar.style.transform = `translateX(${Math.round(shiftX)}px)`;
-            chartBar.style.opacity = dx < -12 ? `${Math.max(0.35, 1 + dx / 130).toFixed(2)}` : '1';
+            chartBar.style.opacity = dx < -10 ? `${Math.max(0.35, 1 + dx / 130).toFixed(2)}` : '1';
             return;
           }
-          const maxW = Math.max(560, window.innerWidth - 68);
+          const maxW = Math.max(560, window.innerWidth - 52);
           const minW = 360;
           lastW = Math.max(minW, Math.min(maxW, startW + dx));
           chartBar.style.width = `${Math.round(lastW)}px`;
-          if (row2) row2.style.width = `${Math.round(lastW)}px`;
+          if (row2 && !state.regionChartFull) row2.style.width = `${Math.round(lastW)}px`;
           if (!rafId) rafId = requestAnimationFrame(liveResizeChart);
-        });
+        };
+
+        const cleanupWindowDrag = () => {
+          window.removeEventListener('pointermove', onWindowPointerMove);
+          window.removeEventListener('pointerup', endBarDrag);
+          window.removeEventListener('pointercancel', endBarDrag);
+          window.removeEventListener('blur', endBarDrag);
+          edgeBar.classList.remove('is-dragging');
+          document.body.style.cursor = '';
+          document.body.style.userSelect = '';
+          if (activePointerId !== null) {
+            try { edgeBar.releasePointerCapture(activePointerId); } catch (_) {}
+            activePointerId = null;
+          }
+        };
 
         const endBarDrag = (e) => {
           if (!dragging) return;
+          if (e && activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
           dragging = false;
-          try { edgeBar.releasePointerCapture(e.pointerId); } catch (_) {}
+          const endX = (e && typeof e.clientX === 'number') ? e.clientX : lastX;
+          const dx = endX - startX;
+          cleanupWindowDrag();
           if (miniDrag) {
             chartBar.classList.remove('is-resizing');
             chartBar.style.transform = '';
             chartBar.style.opacity = '';
             if (didDrag) {
               suppressClick = true;
-              setTimeout(() => { suppressClick = false; }, 80);
-              const dx = e.clientX - startX;
-              if (dx < -32) {
+              setTimeout(() => { suppressClick = false; }, 120);
+              if (dx < -30) {
                 clearMapSelection(); // 왼쪽으로 밀면 차트 완전히 접고 숨김
-              } else if (dx > 32) {
+              } else if (dx > 30) {
                 setRegionChartExpanded(true); // 오른쪽으로 밀면 바로 큰 창 차트로 확장
               }
             }
@@ -6246,20 +6269,19 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           }
           if (didDrag) {
             suppressClick = true;
-            setTimeout(() => { suppressClick = false; }, 80);
-            const dx = e.clientX - startX;
+            setTimeout(() => { suppressClick = false; }, 120);
             const fullThreshold = window.innerWidth * 0.66;
             if (state.regionChartFull) {
               if (lastW <= 490) {
                 setRegionChartExpanded(false);
-              } else if (dx < -45) {
+              } else if (dx < -40) {
                 setRegionChartFull(false);
               } else {
                 setRegionChartFull(true);
               }
-            } else if (dx > 45 || lastW >= fullThreshold) {
+            } else if (dx > 40 || lastW >= fullThreshold) {
               setRegionChartFull(true);
-            } else if (dx < -45 || lastW <= 490) {
+            } else if (dx < -40 || lastW <= 490) {
               setRegionChartExpanded(false);
             } else {
               setRegionChartFull(false);
@@ -6267,12 +6289,37 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           }
         };
 
-        edgeBar.addEventListener('pointerup', endBarDrag);
-        edgeBar.addEventListener('pointercancel', endBarDrag);
+        edgeBar.addEventListener('mousedown', (e) => { e.stopPropagation(); });
+        edgeBar.addEventListener('pointerdown', (e) => {
+          if (e.button && e.button !== 0) return;
+          if (!state.selectedGu) return;
+          e.preventDefault();
+          e.stopPropagation();
+          dragging = true;
+          didDrag = false;
+          miniDrag = !state.regionChartExpanded;
+          activePointerId = e.pointerId ?? null;
+          startX = e.clientX;
+          lastX = e.clientX;
+          startW = chartBar.getBoundingClientRect().width;
+          lastW = startW;
+          if (activePointerId !== null) {
+            try { edgeBar.setPointerCapture(activePointerId); } catch (_) {}
+          }
+          window.addEventListener('pointermove', onWindowPointerMove, { passive: false });
+          window.addEventListener('pointerup', endBarDrag);
+          window.addEventListener('pointercancel', endBarDrag);
+          window.addEventListener('blur', endBarDrag);
+        });
+
         edgeBar.addEventListener('click', (e) => {
           e.stopPropagation();
           if (suppressClick) return;
-          setRegionChartExpanded(!state.regionChartExpanded);
+          if (state.regionChartFull) {
+            setRegionChartFull(false);
+          } else {
+            setRegionChartExpanded(!state.regionChartExpanded);
+          }
         });
       })();
 
