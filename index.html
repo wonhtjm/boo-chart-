@@ -1012,6 +1012,8 @@
         <div class="flex items-center gap-1.5 text-xs font-extrabold text-white min-w-0">
           <button id="btnBackToSeoul" class="text-indigo-300 hover:text-indigo-200 underline underline-offset-2 shrink-0">서울 전체</button>
           <span class="text-slate-500">›</span>
+          <button id="btnBackToRegionChart" type="button" class="hidden text-indigo-300 hover:text-indigo-200 underline underline-offset-2 shrink-0">강남구</button>
+          <span id="drillAptSep" class="hidden text-slate-500">›</span>
           <span id="drillGuName" class="text-amber-300 truncate">강남구</span>
           <span id="drillScopeLabel" class="text-[10.5px] font-medium text-slate-400 shrink-0">5년 월봉</span>
         </div>
@@ -1045,6 +1047,7 @@
       <div id="inlineDetailFoldWrap" class="ui-fold">
         <div class="ui-fold-inner">
       <div id="inlineRegionDetail" class="flex flex-1 min-h-0 flex-col gap-2.5 overflow-y-auto thin-scroll pr-0.5">
+        <div id="irAreaPills" class="hidden flex flex-wrap items-center gap-1.5 shrink-0"></div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 shrink-0">
           <div class="rounded-xl bg-slate-900/85 border border-slate-800/90 px-3.5 py-2.5 min-w-0">
             <div id="irPriceLabel" class="text-[11px] font-bold text-slate-400 truncate">국토부 실거래가 (확정 집계 2016.01~2026.10)</div>
@@ -3016,6 +3019,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           layer.on('click', (ev) => {
             L.DomEvent.stopPropagation(ev);
             if (hoverEl) hoverEl.classList.add('hidden');
+            state.selectedId = null;
+            state.selectedIndexProp = null;
+            if (boundaryLayer) boundaryLayer.clearLayers();
             state.selectedGu = gu;
             state.selectedDong = dName;
             renderDistrictChoropleth();
@@ -3547,6 +3553,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           layer.on('mouseout', () => { if (hoverEl) hoverEl.classList.add('hidden'); });
           layer.on('click', (ev) => {
             L.DomEvent.stopPropagation(ev);
+            state.selectedId = null;
+            state.selectedIndexProp = null;
+            if (boundaryLayer) boundaryLayer.clearLayers();
             state.selectedDong = (state.selectedDong === dName) ? null : dName;
             renderDongChoropleth();
             renderDongDrilldownBar();
@@ -3668,6 +3677,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         document.getElementById('btnFbBackSeoul').addEventListener('click', resetSeoulView);
         grid.querySelectorAll('[data-fb-dong]').forEach((btn) => {
           btn.addEventListener('click', () => {
+            state.selectedId = null;
+            state.selectedIndexProp = null;
+            if (boundaryLayer) boundaryLayer.clearLayers();
             state.selectedDong = btn.dataset.fbDong;
             renderDongDrilldownBar();
             renderRankingDrawer();
@@ -3732,11 +3744,30 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       }
     }
 
+    function getSelectedApartmentProp() {
+      if (!state.selectedId || state.selectedIndexProp) return null;
+      return state.properties.find((x) => x.id === state.selectedId) || null;
+    }
+
     function syncDrillHeaderLabels() {
       const guEl = document.getElementById('drillGuName');
       const scopeEl = document.getElementById('drillScopeLabel');
-      if (guEl && state.selectedGu) {
-        guEl.textContent = state.selectedDong ? `${state.selectedGu} ${state.selectedDong}` : state.selectedGu;
+      const backBtn = document.getElementById('btnBackToRegionChart');
+      const aptSep = document.getElementById('drillAptSep');
+      const aptProp = getSelectedApartmentProp();
+      if (aptProp && guEl) {
+        if (backBtn) {
+          backBtn.textContent = aptProp.dong ? `${aptProp.district} ${aptProp.dong}` : aptProp.district;
+          backBtn.classList.remove('hidden');
+        }
+        if (aptSep) aptSep.classList.remove('hidden');
+        guEl.textContent = getDisplayName(aptProp);
+      } else {
+        if (backBtn) backBtn.classList.add('hidden');
+        if (aptSep) aptSep.classList.add('hidden');
+        if (guEl && state.selectedGu) {
+          guEl.textContent = state.selectedDong ? `${state.selectedGu} ${state.selectedDong}` : state.selectedGu;
+        }
       }
       if (scopeEl) {
         const isRegime = (state.heatmapMetric === 'change' && state.changeRegime && REGIME_PRESETS[state.changeRegime]);
@@ -3759,8 +3790,12 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       }
       if (wrapFold) wrapFold.classList.add('open');
       syncDrillHeaderLabels();
+      const aptPropBar = getSelectedApartmentProp();
       const chartBtn = document.getElementById('btnOpenRegionChart');
-      if (chartBtn) chartBtn.textContent = state.selectedDong ? `📈 ${state.selectedDong} 크게 보기` : `📈 ${state.selectedGu} 크게 보기`;
+      if (chartBtn) {
+        const lbl = aptPropBar ? getDisplayName(aptPropBar) : (state.selectedDong || state.selectedGu);
+        chartBtn.textContent = `📈 ${lbl} 크게 보기`;
+      }
       const gu = state.selectedGu;
       const dongStats = computeDongStats(gu);
       const propDongMap = new Map(dongStats.map((d) => [d.dong, d.avgVal]));
@@ -3784,6 +3819,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
       wrap.querySelectorAll('[data-dong]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          state.selectedId = null;
+          state.selectedIndexProp = null;
+          if (boundaryLayer) boundaryLayer.clearLayers();
           state.selectedDong = btn.dataset.dong || null;
           renderDongChoropleth();
           renderDongDrilldownBar();
@@ -3801,9 +3839,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
       const btn = document.getElementById('btnOpenRegionChart');
       if (btn) {
-        btn.textContent = state.regionChartExpanded
-          ? '⤡ 축소'
-          : (state.selectedDong ? `📈 ${state.selectedDong} 크게 보기` : `📈 ${gu} 크게 보기`);
+        const lbl2 = aptPropBar ? getDisplayName(aptPropBar) : (state.selectedDong || gu);
+        btn.textContent = state.regionChartExpanded ? '⤡ 축소' : `📈 ${lbl2} 크게 보기`;
       }
       if (state.regionChartExpanded) {
         renderInlineRegionDetailChart();
@@ -3818,14 +3855,27 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     function renderMini5YearChart(gu, dong = null) {
       const canvas = document.getElementById('mini5yChartCanvas');
       if (!canvas || !gu) return;
+      const aptProp = getSelectedApartmentProp();
       const scope = dong ? 'dong' : 'gu';
-      const idxProp = buildRegionalIndexProperty(scope, gu, dong);
+      let idxProp = aptProp || buildRegionalIndexProperty(scope, gu, dong);
       const asOfYm = TIMELAPSE_MONTHS[state.timelapseIdx];
       const cutoffDate = `${asOfYm}-31`;
-      const trades = (idxProp.trades || []).filter((t) => t.date <= cutoffDate);
-      const allCandles = aggregateOHLC(idxProp, trades.length ? trades : idxProp.trades, 'M', 'total', state.dealType, state.currency);
-      // Attach MOLIT_SEOUL_MONTHLY[gu].c ONLY for gu-level all+sale (other types/dongs already carry their own real volume!)
-      const molit = (!idxProp.isLiveSeries && scope === 'gu' && typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
+      let baseTrades = idxProp.trades || [];
+      let aptAreaLabel = '';
+      if (aptProp) {
+        const areas = getComplexAreas(aptProp);
+        const selAreaObj = areas.find((a) => Math.abs(a.area - state.selectedArea) < 0.15) || areas[0];
+        if (selAreaObj) {
+          state.selectedArea = selAreaObj.area;
+          aptAreaLabel = ` ${selAreaObj.area.toFixed(0)}㎡`;
+        }
+        const qMini = getPropertyQuote(aptProp, state.dealType, selAreaObj);
+        baseTrades = (qMini && qMini.areaTrades && qMini.areaTrades.length) ? qMini.areaTrades : baseTrades;
+      }
+      const trades = baseTrades.filter((t) => t.date <= cutoffDate);
+      const allCandles = aggregateOHLC(idxProp, trades.length ? trades : baseTrades, 'M', 'total', state.dealType, state.currency);
+      // Attach MOLIT_SEOUL_MONTHLY[gu].c ONLY for gu-level all+sale (other types/dongs/apartments already carry their own real volume!)
+      const molit = (!aptProp && !idxProp.isLiveSeries && scope === 'gu' && typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
       if (molit) {
         const volMap = new Map();
         molit.months.forEach((ym, idx) => volMap.set(ym, molit.monthly[gu].c[idx] || 0));
@@ -3846,7 +3896,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       if (isRegimeChart && regimeWin) {
         const sKey = `${regimeWin.startYm}-01`;
         const eKey = `${regimeWin.endYm}-01`;
-        const fullAll = aggregateOHLC(idxProp, idxProp.trades, 'M', 'total', state.dealType, state.currency);
+        const fullAll = aggregateOHLC(idxProp, baseTrades, 'M', 'total', state.dealType, state.currency);
         if (molit) {
           const volMap = new Map();
           molit.months.forEach((ym, idx) => volMap.set(ym, molit.monthly[gu].c[idx] || 0));
@@ -3898,9 +3948,10 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const curLbl = state.currency === 'USD' ? 'USD' : 'KRW';
       const scopeEl = document.getElementById('drillScopeLabel');
       if (scopeEl) scopeEl.textContent = isRegimeChart ? (REGIME_PRESETS[state.changeRegime]?.name || '정부 기간') : '5년 월봉';
+      const titleSubject = aptProp ? `${getDisplayName(aptProp)}${aptAreaLabel}` : (dong ? `${gu} ${dong}` : gu);
       document.getElementById('mini5yTitle').textContent = isRegimeChart
-        ? `${dong ? `${gu} ${dong}` : gu} · ${regimeWin.label} 월봉 (${candles.length}개월)`
-        : `${dong ? `${gu} ${dong}` : gu} · 5년 월봉 (${candles.length}개월 · ${dealLbl}/${curLbl})`;
+        ? `${titleSubject} · ${regimeWin.label} 월봉 (${candles.length}개월)`
+        : `${titleSubject} · 5년 월봉 (${candles.length}개월 · ${dealLbl}/${curLbl})`;
       document.getElementById('mini5yPrice').textContent = formatUnitVal(last.close, 'total', state.dealType, state.currency);
       const chgEl = document.getElementById('mini5yChange');
       chgEl.textContent = `${isRegimeChart ? '기간' : '5년'} ${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(1)}%`;
@@ -4246,7 +4297,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
 
       syncDrillHeaderLabels();
       if (btn) {
-        btn.textContent = state.selectedDong ? `📈 ${state.selectedDong} 크게 보기` : `📈 ${state.selectedGu || ''} 크게 보기`;
+        const aptBtnProp = getSelectedApartmentProp();
+        const btnLbl = aptBtnProp ? getDisplayName(aptBtnProp) : (state.selectedDong || state.selectedGu || '');
+        btn.textContent = state.regionChartExpanded ? '⤡ 축소' : `📈 ${btnLbl} 크게 보기`;
       }
       const topDockBar = document.getElementById('btnToggleTopDock');
       if (topDockBar) {
@@ -4821,17 +4874,51 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       syncDrillHeaderLabels();
       const gu = state.selectedGu;
       const dong = state.selectedDong || null;
-      const p = buildRegionalIndexProperty(dong ? 'dong' : 'gu', gu, dong);
-      const q = getPropertyQuote(p, state.dealType, { area: 84.0 });
+      const aptProp = getSelectedApartmentProp();
+      const p = aptProp || buildRegionalIndexProperty(dong ? 'dong' : 'gu', gu, dong);
+      const areaWrap = document.getElementById('irAreaPills');
+      let selAreaObj = { area: 84.0 };
+      if (aptProp) {
+        const areas = getComplexAreas(aptProp);
+        selAreaObj = areas.find((a) => Math.abs(a.area - state.selectedArea) < 0.15) || areas[0] || { area: 84.0 };
+        if (selAreaObj) state.selectedArea = selAreaObj.area;
+        if (areaWrap) {
+          areaWrap.classList.remove('hidden');
+          areaWrap.innerHTML = areas.map((a) => {
+            const py = Math.round(a.area / 3.3058);
+            const active = selAreaObj && Math.abs(a.area - selAreaObj.area) < 0.15;
+            return `<button type="button" data-ir-area="${a.area}" class="px-2 py-0.5 rounded-lg text-[11px] font-bold transition ${active ? 'bg-indigo-600 text-white border border-indigo-400/60' : 'bg-slate-800/85 text-slate-300 border border-slate-700/80 hover:bg-slate-700'}">${a.area.toFixed(1)}㎡ (${py}평)</button>`;
+          }).join('');
+          areaWrap.querySelectorAll('[data-ir-area]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              state.selectedArea = parseFloat(btn.dataset.irArea);
+              renderInlineRegionDetailChart();
+            });
+          });
+        }
+      } else if (areaWrap) {
+        areaWrap.classList.add('hidden');
+        areaWrap.innerHTML = '';
+      }
+      const q = getPropertyQuote(p, state.dealType, selAreaObj);
 
       const dealLbl = DEAL_META[state.dealType].label;
       const curLbl = state.currency === 'USD' ? 'USD' : 'KRW';
-      document.getElementById('irPriceLabel').textContent = `${dong ? `${gu} ${dong}` : gu} · 국토부 84㎡ ${dealLbl} (${curLbl})`;
+      if (aptProp) {
+        const pyTxt = selAreaObj ? `${selAreaObj.area.toFixed(1)}㎡(${Math.round(selAreaObj.area / 3.3058)}평)` : '84㎡';
+        document.getElementById('irPriceLabel').textContent = `${getDisplayName(aptProp)} · ${pyTxt} ${dealLbl} (${curLbl})`;
+      } else {
+        document.getElementById('irPriceLabel').textContent = `${dong ? `${gu} ${dong}` : gu} · 국토부 84㎡ ${dealLbl} (${curLbl})`;
+      }
       document.getElementById('irPriceVal').textContent = q.heroPriceText;
       const pctEl = document.getElementById('irPctVal');
       pctEl.textContent = (q.pct === null || !Number.isFinite(q.pct)) ? '자료없음' : `${q.sign}${q.pct.toFixed(2)}%`;
       pctEl.className = `text-[11px] font-extrabold tabular-nums ${q.pct >= 0 ? 'text-rose-400' : 'text-blue-400'}`;
-      document.getElementById('irPriceSub').textContent = `기준 ${TIMELAPSE_MONTHS[state.timelapseIdx]} · ${state.currency === 'USD' ? '월말환율 환산' : '국토부 실거래'}`;
+      if (aptProp) {
+        document.getElementById('irPriceSub').textContent = `${aptProp.district} ${aptProp.dong} · ${aptProp.builtYear}년 준공 · ${(aptProp.households || 0).toLocaleString('ko-KR')}세대`;
+      } else {
+        document.getElementById('irPriceSub').textContent = `기준 ${TIMELAPSE_MONTHS[state.timelapseIdx]} · ${state.currency === 'USD' ? '월말환율 환산' : '국토부 실거래'}`;
+      }
 
       const peakEl = document.getElementById('irPeakVal');
       peakEl.textContent = `${q.peakDrawdownPct > 0 ? '+' : ''}${q.peakDrawdownPct.toFixed(1)}%`;
@@ -4839,7 +4926,7 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       document.getElementById('irJeonseVal').textContent = `전세가율 ${q.jeonseRatioPct.toFixed(1)}%`;
       document.getElementById('irGapVal').textContent = `갭 ${state.currency === 'USD' ? formatUsdK(q.gapVal) : q.gapVal.toFixed(1) + '억'}`;
 
-      const qTerm = encodeURIComponent(dong ? `${gu} ${dong}` : gu);
+      const qTerm = encodeURIComponent(aptProp ? `${aptProp.district} ${aptProp.dong} ${getDisplayName(aptProp)}` : (dong ? `${gu} ${dong}` : gu));
       document.getElementById('irNaverLink').href = `https://new.land.naver.com/search?sk=${qTerm}`;
       document.getElementById('irHogangLink').href = `https://hogangnono.com/search?q=${qTerm}`;
       document.getElementById('irBtnUnit').textContent = state.currency === 'USD'
@@ -4851,8 +4938,8 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const box = document.getElementById('inlineLwChartBox');
       if (!box) return;
       const allCandles = aggregateOHLC(p, q.areaTrades, 'M', state.unit, state.dealType, state.currency);
-      // Attach real MOLIT monthly transaction volume when available
-      const molit = (typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
+      // Attach real MOLIT monthly transaction volume only for regional index (not individual apartment)
+      const molit = (!aptProp && !p.isLiveSeries && !dong && typeof MOLIT_SEOUL_MONTHLY !== 'undefined' && MOLIT_SEOUL_MONTHLY?.monthly?.[gu]) ? MOLIT_SEOUL_MONTHLY : null;
       if (molit) {
         const volMap = new Map();
         molit.months.forEach((ym, idx) => volMap.set(ym, molit.monthly[gu].c[idx] || 0));
@@ -4960,6 +5047,9 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
     }
 
     function selectDistrict(gu) {
+      state.selectedId = null;
+      state.selectedIndexProp = null;
+      if (boundaryLayer) boundaryLayer.clearLayers();
       state.selectedGu = gu;
       state.selectedDong = null;
       if (state.selectedIndexProp && document.getElementById('detailDrawer')?.classList.contains('open')) {
@@ -5667,10 +5757,23 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       const areas = getComplexAreas(p);
       const rep = areas.find((a) => a.area >= 80 && a.area <= 90) || areas[0];
       state.selectedArea = rep ? rep.area : null;
-      document.getElementById('detailDrawer').classList.add('open');
+      if (p.district) {
+        state.selectedGu = p.district;
+        state.selectedDong = p.dong || null;
+      }
+      // Keep right-side drawer closed and show the apartment chart in the existing left chart panel
+      const drawerEl = document.getElementById('detailDrawer');
+      if (drawerEl) drawerEl.classList.remove('open', 'expanded');
+      state.drawerExpanded = false;
+      const sliderEl = document.getElementById('topDockSlider');
+      if (sliderEl) sliderEl.classList.remove('dock-collapsed');
+      renderDistrictChoropleth();
+      renderDongChoropleth();
+      renderDongDrilldownBar();
       renderMapPins();
       renderRankingDrawer();
-      renderDetailDrawer();
+      updateBottomHud();
+      setRegionChartExpanded(true);
       drawRealPropertyBoundary(p);
     }
 
@@ -6056,6 +6159,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       });
       document.getElementById('btnResetSeoul').addEventListener('click', resetSeoulView);
       document.getElementById('btnBackToSeoul').addEventListener('click', resetSeoulView);
+      document.getElementById('btnBackToRegionChart')?.addEventListener('click', () => {
+        state.selectedId = null;
+        state.selectedIndexProp = null;
+        if (boundaryLayer) boundaryLayer.clearLayers();
+        renderDongDrilldownBar();
+        renderMapPins();
+        renderRankingDrawer();
+      });
       const openActiveRegionChart = () => {
         if (!state.selectedGu) return;
         setRegionChartExpanded(!state.regionChartExpanded);
