@@ -152,11 +152,34 @@ def fetch_month_raw(api_key: str, lawd_cd: str, deal_ymd: str, raise_on_error: b
     return items
 
 
+EXTRA_ALIASES = {
+    "창동주공3단지": ["창동주공3단지(해등마을)", "창동주공(3단지)", "주공3단지", "주공3"],
+    "신도림 대림e편한세상4차": ["신도림4차e-편한세상", "신도림4차e편한세상", "신도림대림4차", "대림4차"],
+    "롯데캐슬 골드파크1차": ["금천롯데캐슬골드파크1차", "롯데캐슬골드파크1차"],
+    "래미안원펜타스": ["래미안 원펜타스", "신반포15차"],
+    "래미안트리니원": ["래미안 트리니원", "반포주공1단지3주구"],
+    "래미안대치팰리스1단지": ["래미안대치팰리스", "래미안 대치팰리스"],
+    "래미안대치팰리스2단지": ["래미안대치팰리스", "래미안 대치팰리스"],
+    "서초푸르지오써밋 2단지": ["서초푸르지오써밋"],
+    "청담파라곤2 2단지": ["청담파라곤2"],
+    "신반포센트럴자이": ["신반포6차", "신반포센트럴자이"],
+    "반포르엘": ["반포르엘", "신반포14차"],
+    "반포르엘2차": ["반포르엘2차", "신반포14차"],
+    "아크로리버뷰": ["아크로리버뷰신반포", "아크로리버뷰"],
+    "현대6,7차아파트압구": ["현대6차", "현대7차", "현대6·7차", "현대67차"],
+    "도곡동 현대하이페리온": ["현대하이페리온", "도곡현대하이페리온"],
+    "삼성타워팰리스1차": ["타워팰리스1", "타워팰리스1차"],
+    "삼성타워팰리스2차": ["타워팰리스2", "타워팰리스2차"],
+    "세곡리엔파트4단지": ["세곡리엔파크4단지"],
+}
+
+
 def build_complex_index(complexes: list[dict]) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
     exact_idx: dict[str, list[dict]] = {}
     loose_idx: dict[str, list[dict]] = {}
     for c in complexes:
-        names = [c.get("name", "")] + list(c.get("aliases") or [])
+        cname = c.get("name", "")
+        names = [cname] + list(c.get("aliases") or []) + list(EXTRA_ALIASES.get(cname) or [])
         for nm in names:
             k1 = norm_name(nm)
             k2 = norm_name_loose(nm)
