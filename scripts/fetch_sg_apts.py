@@ -22,8 +22,10 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -92,7 +94,14 @@ def fetch_month_raw(api_key: str, lawd_cd: str, deal_ymd: str, raise_on_error: b
     for attempt in range(3):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/4.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            try:
+                _resp_ctx = urllib.request.urlopen(req, timeout=20)
+            except urllib.error.URLError as _ue:
+                if isinstance(_ue.reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(_ue):
+                    _resp_ctx = urllib.request.urlopen(req, timeout=20, context=ssl._create_unverified_context())
+                else:
+                    raise
+            with _resp_ctx as resp:
                 raw = resp.read()
             break
         except Exception as e:

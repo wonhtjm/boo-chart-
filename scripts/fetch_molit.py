@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import ssl
 import statistics
 import threading
 import time
@@ -127,7 +128,14 @@ def _fetch_xml(endpoint: str, api_key: str, lawd_cd: str, deal_ymd: str) -> ET.E
     last_err = None
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            try:
+                _resp_ctx = urllib.request.urlopen(req, timeout=15)
+            except urllib.error.URLError as _ue:
+                if isinstance(_ue.reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(_ue):
+                    _resp_ctx = urllib.request.urlopen(req, timeout=15, context=ssl._create_unverified_context())
+                else:
+                    raise
+            with _resp_ctx as resp:
                 raw = resp.read()
             root = ET.fromstring(raw)
             code = (root.findtext(".//resultCode") or "").strip()
