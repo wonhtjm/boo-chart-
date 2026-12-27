@@ -2,11 +2,11 @@ name: Update MOLIT Seoul Real-Estate Data
 
 on:
   schedule:
-    - cron: '0 22 * * *'
+    - cron: '0 1 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: '수집 모드 (daily: 최근 2개월 / backfill: 과거 일괄)'
+        description: '수집 모드 (daily: 최근 3개월 / backfill: 과거 일괄)'
         required: true
         default: 'daily'
         type: choice
@@ -39,15 +39,28 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode || 'daily' }}"
           START="${{ github.event.inputs.start_ym || '201601' }}"
-          python3 scripts/fetch_molit.py --mode "$MODE" --start "$START" --out data/molit_seoul_live.json
+          OK=0
+          for i in 1 2 3; do
+            echo "[ATTEMPT $i/3] MOLIT 수집 시작..."
+            if python3 scripts/fetch_molit.py --mode "$MODE" --start "$START" --out data/molit_seoul_live.json; then
+              OK=1
+              break
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "[RETRY] 실패 감지 → 3분 대기 후 재시도합니다."
+              sleep 180
+            fi
+          done
+          test "$OK" -eq 1
 
       - name: Commit & push updated dataset
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/molit_seoul_live.json data/apts/
           if ! git diff --cached --quiet; then
             git commit -m "chore: update MOLIT Seoul real-estate data"
+            git pull --rebase origin main
             git push
           else
             echo "변경 사항 없음"
