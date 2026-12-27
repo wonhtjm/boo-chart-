@@ -754,6 +754,35 @@ def main():
     }
     raw_apt_all_sale: dict[str, dict[str, list[dict]]] = {}
 
+    probe_ym = ordered_yms[1] if len(ordered_yms) >= 2 else ordered_yms[0]
+    print(f"[PREFLIGHT] 서초구(11650) {probe_ym} apt_sale 응답 점검 중...", flush=True)
+    try:
+        key_param = api_key if "%" in api_key else urllib.parse.quote(api_key, safe="")
+        probe_url = (
+            f"{ENDPOINTS['apt_sale']}?serviceKey={key_param}"
+            f"&LAWD_CD=11650&DEAL_YMD={probe_ym}&pageNo=1&numOfRows=1"
+        )
+        probe_req = urllib.request.Request(probe_url, headers={"User-Agent": "BooChart-MOLIT-Fetcher/4.0"})
+        try:
+            _pctx = urllib.request.urlopen(probe_req, timeout=12)
+        except urllib.error.URLError as _ue:
+            if isinstance(_ue.reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(_ue):
+                _pctx = urllib.request.urlopen(probe_req, timeout=12, context=ssl._create_unverified_context())
+            else:
+                raise
+        with _pctx as _presp:
+            _praw = _presp.read()
+        _proot = ET.fromstring(_praw)
+        _pcode = (_proot.findtext(".//resultCode") or "").strip()
+        if _pcode not in ("00", "000", ""):
+            _pmsg = (_proot.findtext(".//resultMsg") or "Unknown API error").strip()
+            raise SystemExit(f"[PREFLIGHT-FAIL] MOLIT API 오류 ({_pcode}): {_pmsg}")
+        print(f"[PREFLIGHT OK] 서초구 {probe_ym} 정상 응답 확인 → 본 수집을 시작합니다.", flush=True)
+    except SystemExit:
+        raise
+    except Exception as _pe:
+        raise SystemExit(f"[PREFLIGHT-FAIL] apis.data.go.kr 연결/응답 실패 ({probe_ym}): {_pe}")
+
     with ThreadPoolExecutor(max_workers=5) as pool:
         for ym in ordered_yms:
             if max_seconds > 0 and completed_yms and (time.time() - run_t0) >= max_seconds:
