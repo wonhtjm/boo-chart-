@@ -3,6 +3,8 @@ name: Update MOLIT Seoul Real-Estate Data
 on:
   schedule:
     - cron: '0 1 * * *'
+    - cron: '0 5 * * *'
+    - cron: '0 9 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -37,6 +39,14 @@ jobs:
         env:
           MOLIT_API_KEY: ${{ secrets.MOLIT_API_KEY }}
         run: |
+          TODAY_KST=$(TZ=Asia/Seoul date +%Y-%m-%d)
+          HOUR_KST=$(TZ=Asia/Seoul date +%H)
+          LAST_GEN=$(python3 -c "import json; print(json.load(open('data/molit_seoul_live.json')).get('generated',''))" 2>/dev/null || echo "")
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$LAST_GEN" = "$TODAY_KST" ]; then
+            echo "[SKIP] 오늘($TODAY_KST) 이미 갱신 완료됨 → 중복 실행을 건너뜁니다."
+            exit 0
+          fi
+
           MODE="${{ github.event.inputs.mode || 'daily' }}"
           START="${{ github.event.inputs.start_ym || '201601' }}"
           OK=0
@@ -51,7 +61,13 @@ jobs:
               sleep 180
             fi
           done
-          test "$OK" -eq 1
+          if [ "$OK" -ne 1 ]; then
+            if [ "${{ github.event_name }}" = "schedule" ] && [ "$HOUR_KST" -lt 17 ]; then
+              echo "[WARN] apis.data.go.kr 일시 타임아웃 → 다음 스케줄(14시/18시 KST)에서 자동 재시도합니다."
+              exit 0
+            fi
+            exit 1
+          fi
 
       - name: Commit & push updated dataset
         run: |
