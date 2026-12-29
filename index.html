@@ -3757,11 +3757,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
       });
     }
 
-    // CLEAN RULE: Show property pins ONLY after drilling into a district (or when a specific property is selected)
+    // CLEAN RULE: FPS-style frustum culling — render apartment pins ONLY when zoomed into ~1 gu (z >= 12.6) and inside current viewport
+    const APT_MIN_ZOOM = 12.6;
     function renderMapPins() {
       if (!map || !pinLayer) return;
       pinLayer.clearLayers();
+      const lbl = document.getElementById('showAptsLabel');
       if (!state.showAptsOnMap) {
+        if (lbl) lbl.textContent = '히트맵만 보기';
         if (!state.selectedId || state.selectedIndexProp) return;
       }
 
@@ -3770,24 +3773,32 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         list = state.properties.filter((p) => p.id === state.selectedId);
       } else {
         const z = map.getZoom();
-        const bounds = map.getBounds().pad(0.15);
-        const minHH = z < 11.8 ? 1000 : z < 12.6 ? 400 : 300;
-        const maxPins = z < 11.8 ? 45 : z < 12.6 ? 70 : 110;
-        const baseList = state.selectedGu ? getFilteredProperties(false) : getFilteredProperties(true);
-        const inView = [];
-        let selProp = null;
-        for (const p of baseList) {
-          const geo = COMPLEX_GEO_DATA[p.id];
-          if (!geo || !geo.lat || !geo.lng) continue;
-          if (p.id === state.selectedId) { selProp = p; continue; }
-          if ((p.households || 0) < 300) continue;
-          if (!bounds.contains([geo.lat, geo.lng])) continue;
-          if ((p.households || 0) < minHH && !p.major) continue;
-          inView.push(p);
+        if (lbl) lbl.textContent = z < APT_MIN_ZOOM ? '확대 시 단지 표시' : '아파트도 보기';
+        if (z < APT_MIN_ZOOM) {
+          list = (state.selectedId && !state.selectedIndexProp)
+            ? state.properties.filter((p) => p.id === state.selectedId)
+            : [];
+        } else {
+          const bounds = map.getBounds().pad(0.15);
+          if (typeof ensureVisibleGusLoaded === 'function') ensureVisibleGusLoaded(bounds);
+          const minHH = z < 13.4 ? 1000 : 300;
+          const maxPins = z < 13.4 ? 90 : 130;
+          const baseList = state.selectedGu ? getFilteredProperties(false) : getFilteredProperties(true);
+          const inView = [];
+          let selProp = null;
+          for (const p of baseList) {
+            const geo = COMPLEX_GEO_DATA[p.id];
+            if (!geo || !geo.lat || !geo.lng) continue;
+            if (p.id === state.selectedId) { selProp = p; continue; }
+            if ((p.households || 0) < 300) continue;
+            if (!bounds.contains([geo.lat, geo.lng])) continue;
+            if ((p.households || 0) < minHH && !p.major) continue;
+            inView.push(p);
+          }
+          inView.sort((a, b) => (b.households || 0) - (a.households || 0));
+          list = inView.slice(0, maxPins);
+          if (selProp) list.unshift(selProp);
         }
-        inView.sort((a, b) => (b.households || 0) - (a.households || 0));
-        list = inView.slice(0, maxPins);
-        if (selProp) list.unshift(selProp);
       }
 
       for (const p of list) {
@@ -6541,9 +6552,15 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         }
       });
       document.getElementById('btnScanViewportInBar').addEventListener('click', scanViewportBuildings);
-      const EXTERNAL_APT_GUS = ['서초구', '강남구'];
+      const EXTERNAL_APT_GUS = [
+        '종로구', '중구', '용산구', '성동구', '광진구',
+        '동대문구', '중랑구', '성북구', '강북구', '도봉구',
+        '노원구', '은평구', '서대문구', '마포구', '양천구',
+        '강서구', '구로구', '금천구', '영등포구', '동작구',
+        '관악구', '서초구', '강남구', '송파구', '강동구',
+      ];
       const loadedAptGus = new Set();
-      let aptLoadPromise = null;
+      const loadingAptGus = new Map();
 
       function buildExternalAptTrades(gu, dong, molitMap) {
         const trades = [];
@@ -6606,14 +6623,14 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
         };
       }
 
-      async function ensureExternalAptsLoaded() {
-        if (loadedAptGus.size >= EXTERNAL_APT_GUS.length) return;
-        if (aptLoadPromise) return aptLoadPromise;
-        aptLoadPromise = (async () => {
-          const existingIds = new Set(state.properties.map((x) => x.id));
-          let added = 0;
-          await Promise.all(EXTERNAL_APT_GUS.map(async (gu) => {
-            if (loadedAptGus.has(gu)) return;
+      async function loadGuApts(gus) {
+        const targets = (gus || []).filter((gu) => EXTERNAL_APT_GUS.includes(gu) && !loadedAptGus.has(gu));
+        if (!targets.length) return;
+        const existingIds = new Set(state.properties.map((x) => x.id));
+        let added = 0;
+        await Promise.all(targets.map((gu) => {
+          if (loadingAptGus.has(gu)) return loadingAptGus.get(gu);
+          const p = (async () => {
             try {
               const res = await fetch(`./data/apts/${encodeURIComponent(gu)}.json`, { cache: 'no-store' });
               if (!res.ok) return;
@@ -6654,10 +6671,29 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
               }
               loadedAptGus.add(gu);
             } catch (_) {}
-          }));
-          if (added > 0 && state.showAptsOnMap) renderMapPins();
-        })().finally(() => { aptLoadPromise = null; });
-        return aptLoadPromise;
+          })().finally(() => { loadingAptGus.delete(gu); });
+          loadingAptGus.set(gu, p);
+          return p;
+        }));
+        if (added > 0 && state.showAptsOnMap) renderMapPins();
+      }
+
+      function ensureVisibleGusLoaded(viewBounds) {
+        if (!viewBounds) return;
+        const visible = [];
+        for (const gu of EXTERNAL_APT_GUS) {
+          if (loadedAptGus.has(gu) || loadingAptGus.has(gu)) continue;
+          const gb = typeof guBoundsMap !== 'undefined' ? guBoundsMap[gu] : null;
+          if (gb && gb.intersects(viewBounds)) visible.push(gu);
+        }
+        if (!visible.length && state.selectedGu && !loadedAptGus.has(state.selectedGu) && !loadingAptGus.has(state.selectedGu)) {
+          visible.push(state.selectedGu);
+        }
+        if (visible.length) loadGuApts(visible);
+      }
+
+      async function ensureExternalAptsLoaded() {
+        return loadGuApts(EXTERNAL_APT_GUS);
       }
 
       let featuredMolitLoaded = false;
@@ -6697,19 +6733,20 @@ const MOLIT_SEOUL_MONTHLY = {"source":"국토교통부 실거래가 공개시스
           btn.classList.toggle('border-emerald-400/70', state.showAptsOnMap);
           btn.classList.toggle('text-white', state.showAptsOnMap);
           track.classList.toggle('is-on', state.showAptsOnMap);
-          if (lbl) lbl.textContent = state.showAptsOnMap ? '아파트도 보기' : '히트맵만 보기';
-          if (state.showAptsOnMap) {
-            ensureExternalAptsLoaded().then(() => renderMapPins());
-          } else {
-            renderMapPins();
+          if (lbl) {
+            const z = map ? map.getZoom() : 11;
+            lbl.textContent = state.showAptsOnMap
+              ? (z < APT_MIN_ZOOM ? '확대 시 단지 표시' : '아파트도 보기')
+              : '히트맵만 보기';
           }
+          renderMapPins();
         };
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           applyShowAptsState(!state.showAptsOnMap);
         });
-        // Also lazy-load Seocho/Gangnam complexes when user focuses search input so 원펜타스/트리니원/서초힐스 are searchable right away
-        document.getElementById('globalSearchInput')?.addEventListener('focus', () => {
+        // Lazy-load all 25 gus only when the user actually types into the global search box
+        document.getElementById('globalSearchInput')?.addEventListener('input', () => {
           ensureExternalAptsLoaded();
         }, { once: true });
       })();
